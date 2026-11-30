@@ -38,6 +38,7 @@ class AttemptJournal:
             self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_pending_store
               ON attempts(store_id) WHERE state='PENDING'""")
             self.db.execute('CREATE TABLE IF NOT EXISTS historical_backlog (store_id TEXT NOT NULL, source_hash TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(store_id,source_hash))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS backfill_progress (store_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,max_observed INTEGER NOT NULL,reconcile_next INTEGER NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS daily_frontiers (store_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, head TEXT NOT NULL, unknown_history INTEGER NOT NULL)')
 
     def close(self):
@@ -72,6 +73,22 @@ class AttemptJournal:
                     (store_id,frontier_generation+1,json.dumps(observed[:30]),int(unknown_history is not False)))
             elif unknown_history is not None:
                 self.db.execute('UPDATE daily_frontiers SET unknown_history=? WHERE store_id=?',(int(unknown_history),store_id))
+
+    def backfill_progress(self, store_id):
+        row=self.db.execute('SELECT generation,max_observed,reconcile_next FROM backfill_progress WHERE store_id=?',(store_id,)).fetchone()
+        return dict(generation=row[0],max_observed=row[1],reconcile_next=bool(row[2])) if row else dict(generation=0,max_observed=0,reconcile_next=False)
+
+    def record_backfill_progress(self,store_id,previous,observed,*,reconcile_next):
+        if not valid(store_id,UUID) or type(observed) is not int or observed<0:
+            raise ValueError('BACKFILL_PROGRESS_INVALID')
+        with self.db:
+            # Acquire the SQLite write lock before comparing a concurrent generation.
+            self.db.execute('INSERT INTO backfill_progress VALUES (?,0,0,0) ON CONFLICT DO NOTHING',(store_id,))
+            current=self.backfill_progress(store_id)
+            if current['generation']!=previous['generation']:
+                raise ValueError('BACKFILL_PROGRESS_GENERATION_CONFLICT')
+            self.db.execute('UPDATE backfill_progress SET generation=?,max_observed=?,reconcile_next=? WHERE store_id=?',
+                (current['generation']+1,max(current['max_observed'],observed),int(reconcile_next),store_id))
 
     def bind_backend(self, identity):
         """A staging journal must never replay requests into another project."""

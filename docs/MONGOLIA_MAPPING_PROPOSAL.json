@@ -1,0 +1,87 @@
+{
+  "observed_date_kst": "2026-11-27",
+  "production_modified": false,
+  "auto_apply": false,
+  "evidence": "Registered short URL followed in live Chrome; URL/heading/address stable after >=5s",
+  "stores": [
+    {
+      "store_id": "1b794ae7-3427-43b3-abc4-c383c5dbe2e5",
+      "registered_name": "Saemaeul Emerald",
+      "source_url": "https://maps.app.goo.gl/hY9a51eS63j1batY7",
+      "canonical_url": "https://www.google.com/maps/place/Saemaeul+Korean+Restaurant/@47.9047889,106.9179712,15z/data=!4m6!3m5!1s0x5d96930014bcf947:0xc3d0c5670c5a93a8!8m2!3d47.9047889!4d106.9359956!16s%2Fg%2F11ybzw1s2p",
+      "place_pair": "0x5d96930014bcf947:0xc3d0c5670c5a93a8",
+      "google_entity_id": "/g/11ybzw1s2p",
+      "listing_heading": "Saemaeul Korean Restaurant",
+      "address": "WW3P+W99, BZD - 36 khoroo, Ulaanbaatar 13311",
+      "proposal_status": "VERIFIED_SOURCE_LISTING_PROPOSAL"
+    },
+    {
+      "store_id": "1f02cb35-c70a-4229-aa9a-ca9bac96dffd",
+      "registered_name": "Saemaeul Sila",
+      "source_url": "https://maps.app.goo.gl/duG7dwbAFPLJZd3G6",
+      "canonical_url": "https://www.google.com/maps/place/%EC%83%88%EB%A7%88%EC%9D%84%EC%8B%9D%EB%8B%B9/@47.8938298,106.9074217,21z/data=!4m6!3m5!1s0x5d96930062477797:0x284ec58b821fb874!8m2!3d47.8939134!4d106.9076599!16s%2Fg%2F11zwmzgcqn",
+      "place_pair": "0x5d96930062477797:0x284ec58b821fb874",
+      "google_entity_id": "/g/11zwmzgcqn",
+      "listing_heading": "새마을식당",
+      "address": "VWV5+H37, HUD - 19 khoroo, Ulaanbaatar 17040",
+      "proposal_status": "VERIFIED_SOURCE_LISTING_PROPOSAL"
+    },
+    {
+      "store_id": "2e2a9eae-7bb2-4fc9-8dd8-fcd18d9b9bba",
+      "registered_name": "Saemaeul Naadam",
+      "source_url": "https://maps.app.goo.gl/oze7kDjJEmwrGADr8",
+      "canonical_url": "https://www.google.com/maps/place/Saemaeul+Sikdang+Mongolia/@47.9028125,106.8942882,15z/data=!4m6!3m5!1s0x5d969326f6301cef:0x90899d73cbacfe34!8m2!3d47.9028125!4d106.9123126!16s%2Fg%2F11lcd8y4gc",
+      "place_pair": "0x5d969326f6301cef:0x90899d73cbacfe34",
+      "google_entity_id": "/g/11lcd8y4gc",
+      "listing_heading": "Saemaeul Sikdang Mongolia",
+      "address": "WW36+4WX, HUD - 15 khoroo, Ulaanbaatar 17011",
+      "proposal_status": "VERIFIED_SOURCE_LISTING_PROPOSAL"
+    },
+    {
+      "store_id": "4d38932f-1cf8-4c96-9f70-d901d4653d73",
+      "registered_name": "Saemaeul Seoul St.",
+      "source_url": "https://maps.app.goo.gl/u3fr4P6RS3ZYYyj39",
+      "canonical_url": "https://www.google.com/maps/place/%EC%83%88%EB%A7%88%EC%9D%84%EC%8B%9D%EB%8B%B9/@47.9028125,106.8942882,15z/data=!4m6!3m5!1s0x5d96930046343faf:0x451dbdf138d3e19d!8m2!3d47.9150234!4d106.9061509!16s%2Fg%2F11xf9zwz8h",
+      "place_pair": "0x5d96930046343faf:0x451dbdf138d3e19d",
+      "google_entity_id": "/g/11xf9zwz8h",
+      "listing_heading": "새마을식당",
+      "address": "WW84+2C5, SBD - 4 khoroo, Ulaanbaatar",
+      "proposal_status": "VERIFIED_SOURCE_LISTING_PROPOSAL"
+    },
+    {
+      "store_id": "6f654df2-c105-4008-9071-ccf68dac81fb",
+      "registered_name": "Paik's Noodle UG Emart (2nd)",
+      "source_url": "https://maps.app.goo.gl/1YE9jm547XxUno7y7",
+      "canonical_url": "https://www.google.com/maps/place/PAIK's+NOODLE+(Emart+Urangan)/@47.9039871,106.8991701,17z/data=!3m1!4b1!4m6!3m5!1s0x5d969300562cd4ef:0xdc8a2498d0c55e37!8m2!3d47.9039871!4d106.8991701!16s%2Fg%2F11p2bcz7y4",
+      "place_pair": "0x5d969300562cd4ef:0xdc8a2498d0c55e37",
+      "google_entity_id": "/g/11p2bcz7y4",
+      "listing_heading": "PAIK's NOODLE (Emart Urangan)",
+      "address": "WV3X+HMV Dund Gol St, BGD - 26 khoroo, Ulaanbaatar 16020",
+      "proposal_status": "VERIFIED_SOURCE_LISTING_PROPOSAL"
+    },
+    {
+      "store_id": "bea1abb9-018a-44be-831f-3c89ea76060d",
+      "registered_name": "Saemaeul Ayud",
+      "source_url": "https://maps.app.goo.gl/TZkBdJpNoYyAXbVB8",
+      "canonical_url": "https://www.google.com/maps/place/Saemaeul+Sikdang+Mongolia/@47.9159567,106.9022416,15z/data=!4m6!3m5!1s0x5d969326f6301cef:0x90899d73cbacfe34!8m2!3d47.9028125!4d106.9123126!16s%2Fg%2F11lcd8y4gc",
+      "place_pair": "0x5d969326f6301cef:0x90899d73cbacfe34",
+      "google_entity_id": "/g/11lcd8y4gc",
+      "listing_heading": "Saemaeul Sikdang Mongolia",
+      "address": "WW36+4WX, HUD - 15 khoroo, Ulaanbaatar 17011",
+      "proposal_status": "HELD_REDIRECTS_TO_NAADAM",
+      "duplicate_of_store_id": "2e2a9eae-7bb2-4fc9-8dd8-fcd18d9b9bba",
+      "transient_pair_not_approved": "0x5d9693003f600c55:0x8fc7d52efee2724b"
+    },
+    {
+      "store_id": "e8208694-9367-4699-9200-2b1d8109da7c",
+      "registered_name": "Paik's Noodle Sila",
+      "source_url": "https://maps.app.goo.gl/58Xyt6L4Ci12sWqS9",
+      "canonical_url": "https://www.google.com/maps/place/PAIK'S+NOODLE/@47.8941178,106.905143,17z/data=!4m6!3m5!1s0x5d96930012621e1d:0xcf4424862316ba86!8m2!3d47.8941178!4d106.9077179!16s%2Fg%2F11njgt20b_",
+      "place_pair": "0x5d96930012621e1d:0xcf4424862316ba86",
+      "google_entity_id": "/g/11njgt20b_",
+      "listing_heading": "PAIK'S NOODLE",
+      "address": "25, Ulaanbaatar 17040",
+      "proposal_status": "VERIFIED_SOURCE_LISTING_PROPOSAL"
+    }
+  ]
+}

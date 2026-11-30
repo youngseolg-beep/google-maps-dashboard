@@ -152,8 +152,8 @@ Eastville's live authenticated menu exposed four menuitemradio options with
 aria-checked=false, even after Newest replaced the list. The recent streaming
 path now accepts either explicit selection or NEWEST_SORT_BEHAVIOR_VERIFIED.
 The latter requires all of: an ordinary click on the exact Newest option and
-menu closure; an observed pre-sort chronological inversion; a different first
-ID after the action; an append-stable 30-ID head over consecutive observations
+menu closure; either an observed pre-sort chronological inversion or the bounded
+control contrast described below; a different first ID after the action; an append-stable 30-ID head over consecutive observations
 after scrolling; every sampled date readable, no clear inversions and at least
 three displayed-age bands with unambiguously newer/older pairs. The normal
 menu reopen check must retain the same unmarked four-option structure. No
@@ -321,3 +321,79 @@ credential XML은 Windows DPAPI current-user 보호를 사용한다. 스케줄 �
 최종 승인과 기존 writer 중단 확인 후에만, 사용자가 로컬 두 플래그를 바꾸고
 Enable-ScheduledTask -TaskName 'SVReviewMaster-Daily-2200-APPEND'를 실행한다.
 그 명령과 workflow disable은 이번 작업에서 실행하지 않았다.
+
+
+## 운영 130 이후 보완 (읽기 전용 검증)
+
+### 이미 시간순인 초기 표본의 Siam 정렬 확인
+
+초기 표본의 날짜 역전이 없다는 이유만으로 Newest를 인정하지 않는다.
+선택 상태가 모두 false인 기존 메뉴에서 Lowest rating을 정상 클릭하는
+대조 전환을 최대 한 번 수행한다. 메뉴가 닫히고 초기 첫 ID가 바뀌며 단순
+목록 확장이 아닌 다른 ID 표본이 두 번 안정적으로 관측돼야 대조로 쓴다.
+그다음 Newest를 정상 선택한다. 추가 재시도 루프나 강제 클릭은 없다.
+
+기존 역전 기반 경로는 그대로다. 시간순 대조 표본을 쓰는 추가 경로는 다음을
+모두 요구한다: 전후 날짜 전부 해석 가능, Newest 30-ID 순서가 스크롤 후
+연속 관측에서 유지, 날짜 역전 0, 구별 가능한 기간 3개 이상, 기존 대조
+표본의 같은 위치보다 명확히 최근인 날짜가 하나 이상, 명확히 오래된 위치 0,
+겹치는 ID의 날짜 불일치 0. 클릭/목록 교체/상대 날짜만으로는 통과하지 않는다.
+근거 부족, 메뉴/컨텍스트 유실, 접근 제한 시 기존 backfill/안전 중단을 유지한다.
+게시 시각의 절대 정밀도나 상대 날짜 동률 내부 순서까지 검증한 것은 아니다.
+
+실제 Siam recent 배치 -> SourceWriter를 commit=False로 실행했다.
+초기 8개와 Lowest 대조 10개가 모두 날짜상 시간순이어서 기존 조건에서는
+ACTION_OBSERVED_ONLY였다. 최종 경로는 안정된 30개 날짜 모두 해석,
+역전 0, 명확한 날짜 선후 136쌍, 대조보다 최근인 위치 7 / 오래된 위치 0,
+겹치는 ID 날짜 일치를 확인해 NEWEST_SORT_BEHAVIOR_VERIFIED였다.
+3회 스크롤 한도에서 60/1299 관측 후 ROUND_LIMIT/PARTIAL로 종료했다.
+스크롤·stream 처리 15.0초 / 전체 53.2초, 기존 DB 559행 전후 동일,
+실제 삽입 0, frontier 갱신 0이었다. 최신 privileged source table 대신
+확정 로컬 영수증과 공개 GET history를 사용했으므로 persistence 완료 증거는 아니다.
+
+### 대형 backfill의 본문 감사 진행
+
+원격 위치 복원 기능을 만들지 않았다. Chrome은 여전히 정상 UI로 앞에서부터
+스크롤하며 기존 round/time/접근 제한을 그대로 지킨다. 이미 확정된 source는
+기존처럼 건너뛰고, ADVANCE pass에서는 이전 실행의 명시적 historical_backlog
+본문 감사를 미뤄 새로 관측되는 ID를 먼저 처리한다. 새 ID는 이 때문에
+제외되지 않는다. 미룬 ID는 backlog에 남고 일일/DB 기준선은 전진하지 않는다.
+
+원래 SQLite journal에 backfill_progress 한 테이블로 관측 최대 개수와 pass
+세대를 보관한다. 완료하거나 이전 관측 깊이를 넘지 못한 ADVANCE 다음에는
+RECONCILE pass를 예약해 이전 보류를 다시 감사한다. RECONCILE 다음은 다시
+ADVANCE이므로 같은 앞부분의 고비용 본문 검증만 무한 반복하지 않는다.
+이 최대 개수는 진도 통계이지 coverage 증명/브라우저 커서/정렬 기준선이 아니다.
+미확정 POST가 있으면 이 진도도 갱신하지 않으며 세대 충돌 시 덮어쓰지 않는다.
+시간/카드 제한이나 Google 로딩 자체가 병목이면 스크롤 prefix 재방문은 남는다.
+
+실제 제한된 Sukhumvit backfill은 38/3956 관측, 스크롤·처리 22.5초,
+ROUND_LIMIT/PARTIAL, 기존 DB 221행 전후 동일, 삽입 0이었다.
+이 매장의 임시 journal에는 이전 backlog가 없어 deferred=0이었다.
+실제 Siam의 수정 전 검증 fallback에서는 과거 9개를 미뤘다.
+반복 실행으로 새 tail을 먼저 삽입하고, 정체 뒤 보류를 재감사하는 전체 과정은
+합성 PostgreSQL/PostgREST의 실제 SourceWriter 테스트로 별도 확인했다.
+라이브 대형 매장의 전체 backfill 완료나 직접 스크롤 재개를 입증한 것은 아니다.
+
+### 몽골 canonical 제안과 레거시 검토
+
+MONGOLIA_MAPPING_PROPOSAL.json은 제안 파일일 뿐 collector나 DB에 자동 적용하지
+않는다. 등록된 단축 링크 7개를 각각 새 Chrome 탭에서 열어 URL/업체명/주소가
+5초 이상 뒤 안정화되는지 확인했다. 고유 listing은 6개다.
+Ayud는 일시적으로 다른 place pair를 노출한 뒤 최종적으로 Naadam의
+0x5d969326f6301cef:0x90899d73cbacfe34 / g/11lcd8y4gc로 이동했다.
+따라서 Ayud는 HELD_REDIRECTS_TO_NAADAM이며 transient ID를 승인하지 않는다.
+다른 6개도 제안 검토/승인 전에는 프로덕션 단축 링크를 바꾸지 않는다.
+
+현재 공개 GET로 보이는 11,689행을 실제 legacy_duplicate_candidates 함수로
+검토했다. 같은 매장/정규화 작성자/평점/비어 있지 않은 정규화 본문의
+완전 일치 그룹은 0, 40자 이상 본문 접두 관계는 178쌍, 그중 같은 raw date는
+16쌍, 빈 본문의 동일 작성자/평점 복수 그룹은 0이었다.
+접두 관계나 같은 상대 날짜는 identity 증명이 아니며 자동 연결·병합·삭제에
+사용하지 않는다. 이 함수는 입력을 바꾸지 않고 집계만 반환한다.
+RLS로 보이는 행의 비트랜잭션 조회 결과이며 숨겨진 행까지의 완전성 증명은 아니다.
+
+이번 검증은 모든 backend 쓰기를 차단하고 원본 journal은 읽기 전용으로 열어
+임시 복제본을 사용했다. Chrome은 정상 종료됐고 원본 integrity_check=ok였다.
+스케줄러는 비활성 상태를 유지하며 기존 GitHub writer/main/프로덕션 스키마와
+리뷰/연결 기록에는 어떤 변경도 하지 않았다.

@@ -47,7 +47,10 @@ def run_store(context, config, task, commit, run_id, *, mode="backfill", recent_
             finished = report.get("status")=="STREAM_CAPTURE_FINISHED"
             progress = writer.save_progress(newest_verified=newest,complete=complete,finished=finished)
             if not progress:
-                progress=dict(historical_backlog=len(writer.journal.backlog(store['id'])),
+                progress=dict(backfill_pass_kind='RECONCILE' if writer.backfill_previous['reconcile_next'] else 'ADVANCE',
+                              deferred_historical=len(writer.deferred_seen),
+                              backfill_max_observed=writer.backfill_previous['max_observed'],
+                              historical_backlog=len(writer.journal.backlog(store['id'])),
                               historical_coverage_unknown=(writer.daily_frontier or {}).get('unknown_history',not complete),
                               observed_frontier_saved=False)
             advanced = writer.finish(writer.observed,newest_verified=newest and finished,complete=complete)

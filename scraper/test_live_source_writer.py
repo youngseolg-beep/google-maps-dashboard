@@ -133,6 +133,90 @@ try {
                 batch.isolate_store_pages(context)
 
 
+
+    def test_monotonic_head_uses_one_discriminating_ui_contrast_then_newest(self):
+        before,dates,samples=self.sort_samples()
+        original=(before,['a month ago']*8)
+        contrast=(['low'+str(i) for i in range(8)],['2 years ago','a week ago']+['a month ago']*6)
+        after=samples[-1]
+        page=Mock()
+        page.get_by_role.return_value.filter.return_value.count.return_value=1
+        lowest=page.locator.return_value.filter.return_value.filter.return_value
+        lowest.count.return_value=1
+        option=Mock()
+        option.get_attribute.return_value='false'
+        options=[dict(label=label,role='menuitemradio',state={'aria-checked':'false','aria-selected':None,'aria-pressed':None,'aria-current':None},native_checked=[],indicators=[])
+                 for label in ('most relevant','newest','highest rating','lowest rating')]
+        with patch.object(pilot.probe,'blocked',return_value=False),patch.object(pilot.probe,'same_place',return_value=True), \
+             patch.object(pilot.probe,'selected',return_value=True),patch.object(pilot.probe,'sort_menu_evidence',return_value=options), \
+             patch.object(pilot.probe,'newest_menu_item',side_effect=[None,None,option,None,option,None]), \
+             patch.object(pilot.probe,'ordered_date_sample',side_effect=[original,contrast,contrast,after,after,after]):
+            proof=[]
+            result=pilot.probe.verify_newest_sort(page,'thailand',Mock(),proof)
+        self.assertEqual(result,'NEWEST_SORT_BEHAVIOR_VERIFIED')
+        lowest.first.click.assert_called_once_with(timeout=5000)
+        option.click.assert_called_once_with(timeout=5000)
+        self.assertTrue(next(e for e in proof if e['stage']=='lowest_rating_contrast')['stable_discriminating_head'])
+
+    def test_legacy_duplicate_candidates_are_read_only_and_not_identity_proof(self):
+        from review_source_reconcile import legacy_duplicate_candidates
+        rows=[dict(store_id='one',author='Fixture',rating=5,text='A'*50,date='a month ago'),
+              dict(store_id='one',author='Fixture',rating=5,text='A'*50+' expanded',date='a month ago'),
+              dict(store_id='two',author='Fixture',rating=5,text='A'*50,date='a month ago')]
+        before=deepcopy(rows)
+        result=legacy_duplicate_candidates(rows,production)
+        self.assertEqual(result['prefix_pairs'],1)
+        self.assertEqual(result['same_raw_date_prefix_pairs'],1)
+        self.assertFalse(result['duplicate_identity_proven'])
+        self.assertEqual(result['mutations'],0)
+        self.assertEqual(rows,before)
+
+
+
+    def test_mongolia_proposal_is_unique_except_explicitly_held_redirect(self):
+        from local_review_batch import canonical_place
+        proposal=json.loads((Path(__file__).resolve().parents[1]/'docs/MONGOLIA_MAPPING_PROPOSAL.json').read_text(encoding='utf8'))
+        self.assertFalse(proposal['auto_apply'])
+        self.assertFalse(proposal['production_modified'])
+        stores=proposal['stores']
+        self.assertEqual(len(stores),7)
+        approved=[s for s in stores if s['proposal_status']=='VERIFIED_SOURCE_LISTING_PROPOSAL']
+        self.assertEqual(len(approved),6)
+        self.assertEqual(len({s['place_pair'] for s in approved}),6)
+        for store in stores:self.assertEqual(canonical_place(store['canonical_url']),store['place_pair'])
+        held=next(s for s in stores if s['proposal_status'].startswith('HELD'))
+        self.assertEqual(held['registered_name'],'Saemaeul Ayud')
+        target=next(s for s in stores if s['store_id']==held['duplicate_of_store_id'])
+        self.assertEqual(held['place_pair'],target['place_pair'])
+
+    def test_backfill_generation_conflict_never_overwrites_high_water(self):
+        from review_source_attempt_journal import AttemptJournal
+        store=str(uuid4())
+        with tempfile.TemporaryDirectory() as tmp:
+            left=AttemptJournal(Path(tmp)/'progress.sqlite3')
+            right=AttemptJournal(Path(tmp)/'progress.sqlite3')
+            old=left.backfill_progress(store)
+            left.record_backfill_progress(store,old,200,reconcile_next=True)
+            with self.assertRaisesRegex(ValueError,'BACKFILL_PROGRESS_GENERATION_CONFLICT'):
+                right.record_backfill_progress(store,old,10,reconcile_next=False)
+            self.assertEqual(left.backfill_progress(store)['max_observed'],200)
+            self.assertTrue(left.backfill_progress(store)['reconcile_next'])
+            left.close();right.close()
+
+
+
+    def test_monotonic_control_requires_temporal_dominance_and_stable_ids(self):
+        before,dates,samples=self.sort_samples()
+        control_dates=['8 months ago']*4+['2 years ago']*4
+        evidence=pilot.probe.behavioral_newest_evidence(before,control_dates,samples,contrast=True)
+        self.assertTrue(evidence['verified'])
+        self.assertGreater(evidence['clear_newer_than_control'],0)
+        self.assertEqual(evidence['clear_older_than_control'],0)
+        self.assertFalse(pilot.probe.behavioral_newest_evidence(before,control_dates,samples)['verified'])
+        for labels in (['a week ago']*8,['a month ago']*8,[None]*8):
+            self.assertFalse(pilot.probe.behavioral_newest_evidence(before,labels,samples,contrast=True)['verified'])
+
+
     def sort_samples(self):
         before=['old'+str(i) for i in range(8)]
         before_dates=['2 years ago','a week ago']+['a month ago']*6
@@ -778,6 +862,63 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
             subprocess.run([node,'-e',script],input=json.dumps(row),text=True,check=True,
                            cwd=Path(__file__).resolve().parents[1])
             print('DASHBOARD_POSTGREST_INTEGRATION_PASS')
+
+
+
+    def test_backfill_advances_past_deferred_prefix_and_fairly_retries_history(self):
+        old,new=card('old-held',author='Old'),card('new-tail',author='New')
+        def collect(writer,records,proof):
+            page=Mock()
+            page.locator.return_value.evaluate_all.return_value=[r['source_id'] for r in records]
+            def fields(*args,selected_ids,**kwargs):
+                return {},[r for r in records if r['source_id'] in selected_ids]
+            def audit(*args,evidence_sink,selected_ids,**kwargs):
+                evidence_sink.update(proof)
+                return dict(context_lost=False,identity_mismatch=0)
+            with patch.object(pilot.probe,'audit_loaded_fields',side_effect=fields),patch.object(pilot.probe,'audit_body_sample',side_effect=audit):
+                writer.collect_window(page,Mock(),'fixture',recent=False)
+        first=self.writer()
+        collect(first,[old],{})
+        first.save_progress(finished=True)
+        second=self.writer()
+        collect(second,[old,new],evidence([new]))
+        result=second.save_progress(finished=True)
+        self.assertEqual(result['deferred_historical'],1)
+        self.assertEqual(result['backfill_max_observed'],2)
+        self.assertEqual(len(self.saved()),1)
+        before=self.saved()
+        stalled=self.writer()
+        collect(stalled,[old,new],{})
+        stalled.save_progress(finished=True)
+        self.assertTrue(stalled.journal.backfill_progress(self.store['id'])['reconcile_next'])
+        retry=self.writer()
+        collect(retry,[old,new],evidence([old]))
+        retry.save_progress(finished=True,complete=True)
+        self.assertEqual(len(self.saved()),2)
+        self.assertIn(before[0],self.saved())
+        self.assertEqual(retry.journal.backlog(self.store['id']),{})
+        self.assertEqual(self.api('GET','review_source_baselines',query={'store_id':'eq.'+self.store['id']}),[])
+
+    def test_backfill_generation_conflict_and_uncertain_post_preserve_progress(self):
+        left,right=self.writer(),self.writer()
+        prior=left.journal.backfill_progress(self.store['id'])
+        left.journal.record_backfill_progress(self.store['id'],prior,30,reconcile_next=False)
+        with self.assertRaisesRegex(ValueError,'BACKFILL_PROGRESS_GENERATION_CONFLICT'):
+            right.journal.record_backfill_progress(self.store['id'],prior,999,reconcile_next=False)
+        writer=self.writer()
+        writer.backfill_active=True
+        raw=card('uncertain-tail')
+        api=self.api
+        def lose(method,table,**kwargs):
+            result=api(method,table,**kwargs)
+            if table=='rpc/append_review_sources':raise OSError('lost response')
+            return result
+        with patch.object(production,'supabase_request',side_effect=lose):
+            with self.assertRaises(OSError):writer.append([raw],evidence([raw]))
+        before=writer.journal.backfill_progress(self.store['id'])
+        writer.save_progress(finished=True,complete=True)
+        self.assertEqual(writer.journal.backfill_progress(self.store['id']),before)
+        self.assertIsNone(writer.journal.frontier(self.store['id']))
 
 
     def run_sorted_batch(self, status, historical=False):

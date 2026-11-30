@@ -83,6 +83,10 @@ class SourceWriter:
         self.observed = []
         self.raw_seen = set()
         self.previous_order = []
+        self.backfill_previous = self.journal.backfill_progress(store['id'])
+        self.backfill_deferred = set(self.journal.backlog(store['id'])) if not self.backfill_previous['reconcile_next'] else set()
+        self.backfill_active = False
+        self.deferred_seen = set()
 
     def collect_window(self, page, reviews, store_key, *, recent):
         ids = page.locator('.jftiEf').evaluate_all(
@@ -97,7 +101,17 @@ class SourceWriter:
             self.observed.append(production.hash_google_source_review_id(self.store['id'], identity))
         # Re-read already committed IDs only as boundary evidence. Their bodies
         # and history need no repeat audit after a browser/process restart.
-        pending = [identity for identity in fresh if production.hash_google_source_review_id(self.store['id'],identity) not in self.known]
+        if not recent:
+            self.backfill_active=True
+        pending=[]
+        for identity in fresh:
+            source=production.hash_google_source_review_id(self.store['id'],identity)
+            if source in self.known:
+                continue
+            if not recent and source in self.backfill_deferred:
+                self.deferred_seen.add(source)
+                continue
+            pending.append(identity)
         for offset in range(0,len(pending),250):
             chosen = set(pending[offset:offset+250])
             _, before = probe.audit_loaded_fields(page,len(chosen),include_records=True,selected_ids=chosen)
@@ -130,10 +144,17 @@ class SourceWriter:
         advance=(finished and newest_verified and len(self.observed)>=MIN_OVERLAP
                  and not self.journal.pending_requests(self.store['id'])
                  and (complete or reached or (frontier is None and self.baseline is None)))
+        if self.backfill_active and finished and not self.journal.pending_requests(self.store['id']):
+            self.journal.record_backfill_progress(self.store['id'],self.backfill_previous,len(self.observed),
+                reconcile_next=not self.backfill_previous['reconcile_next'] and
+                    (complete or len(self.observed)<=self.backfill_previous['max_observed']))
         self.journal.record_progress(self.store['id'],self.observed,self.known,self.held,
             frontier_generation=(frontier['generation'] if frontier else 0) if advance else None,
             unknown_history=not complete and (not reached or not frontier or frontier['unknown_history']))
-        return dict(historical_backlog=len(self.journal.backlog(self.store['id'])),
+        return dict(backfill_pass_kind='RECONCILE' if self.backfill_previous['reconcile_next'] else 'ADVANCE',
+                    deferred_historical=len(self.deferred_seen),
+                    backfill_max_observed=self.journal.backfill_progress(self.store['id'])['max_observed'],
+                    historical_backlog=len(self.journal.backlog(self.store['id'])),
                     historical_coverage_unknown=(self.journal.frontier(self.store['id']) or {}).get('unknown_history',not complete),
                     observed_frontier_saved=advance)
 

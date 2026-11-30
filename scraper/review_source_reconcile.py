@@ -110,6 +110,37 @@ def reconcile_preview(store_id, records, history, links, production):
                 full_text_verified=False, historical_coverage_verified=False)
 
 
+
+def legacy_duplicate_candidates(history, production):
+    """Read-only candidate counts. Prefix/body similarity never establishes identity."""
+    by_body=defaultdict(list)
+    empty=defaultdict(list)
+    norm=lambda value: production.normalize_spaces(value or '').casefold()
+    for row in history:
+        author=norm(row.get('author'))
+        if not author or row.get('rating') is None:
+            continue
+        key=(row.get('store_id'),author,float(row['rating']))
+        body=norm(row.get('text'))
+        (by_body if body else empty)[key+(body,) if body else key].append(row)
+    by_author=defaultdict(list)
+    for key,rows in by_body.items():
+        by_author[key[:3]].append((key[3],rows))
+    prefix=0
+    same_raw_date=0
+    for group in by_author.values():
+        for index,(a,rows) in enumerate(group):
+            for b,other in group[index+1:]:
+                if min(len(a),len(b))>=40 and (a.startswith(b) or b.startswith(a)):
+                    prefix+=1
+                    labels={r.get('date') for r in rows+other}
+                    same_raw_date+=len(labels)==1 and None not in labels and '' not in labels
+    return dict(exact_body_groups=sum(len(v)>1 for v in by_body.values()),
+                prefix_pairs=prefix,same_raw_date_prefix_pairs=same_raw_date,
+                rating_only_shared_author_groups=sum(len(v)>1 for v in empty.values()),
+                duplicate_identity_proven=False,mutations=0)
+
+
 def self_test():
     import scraper as production
     store="fixture-store"

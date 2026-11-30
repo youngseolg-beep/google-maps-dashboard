@@ -497,12 +497,13 @@ def newest_sort_verified(status):
     return status in {"NEWEST_SORT_UI_VERIFIED", "NEWEST_SORT_BEHAVIOR_VERIFIED"}
 
 
-def behavioral_newest_evidence(before_ids, before_labels, samples):
+def behavioral_newest_evidence(before_ids, before_labels, samples, *, contrast=False):
     """Require a discriminating pre/post transition AND stable dated ID order."""
     before=displayed_age_evidence(before_labels)
     result=dict(verified=False, reason="INSUFFICIENT_ORDER_EVIDENCE",
                 before=before, sample_count=len(samples), full_coverage_verified=False)
-    if not before_ids or not before["clear_inversions"] or len(samples)<2:
+    if (not before_ids or len(before_ids)!=len(before_labels) or len(set(before_ids))!=len(before_ids)
+            or (not before["clear_inversions"] and not contrast) or len(samples)<2):
         return result
     previous=None
     for ids,labels in samples:
@@ -522,12 +523,29 @@ def behavioral_newest_evidence(before_ids, before_labels, samples):
             or not result["after"]["displayed_order_consistent"]
             or len(set(relative_age_interval(x) for x in labels[:NEWEST_BEHAVIOR_HEAD]))<3):
         return result
-    result.update(verified=True,reason="NEWEST_ACTION_REPLACED_UNSORTED_HEAD_WITH_STABLE_DATED_IDS",
+    if not before["clear_inversions"]:
+        # Only the observed, stable Lowest-rating -> Newest UI contrast permits
+        # a monotonic pre-head. Relative ordering alone still cannot pass.
+        control=[relative_age_interval(x) for x in before_labels]
+        after=[relative_age_interval(x) for x in labels[:len(control)]]
+        before_map=dict(zip(before_ids,before_labels))
+        shared_stable=all(before_map[h]==label for h,label in zip(ids,labels) if h in before_map)
+        newer=sum(a[1]<b[0] for a,b in zip(after,control) if a and b)
+        older=sum(a[0]>b[1] for a,b in zip(after,control) if a and b)
+        result.update(clear_newer_than_control=newer,clear_older_than_control=older,
+                      shared_id_dates_stable=shared_stable)
+        if (not before["displayed_order_consistent"] or len(control)<8 or len(after)!=len(control)
+                or not newer or older or not shared_stable):
+            result["reason"]="CONTROL_TEMPORAL_CONTRAST_INCONCLUSIVE"
+            return result
+    result.update(verified=True,
+                  reason="NEWEST_CONTROL_CONTRAST_TEMPORAL_DOMINANCE" if not before["clear_inversions"]
+                         else "NEWEST_ACTION_REPLACED_UNSORTED_HEAD_WITH_STABLE_DATED_IDS",
                   head_size=NEWEST_BEHAVIOR_HEAD)
     return result
 
 
-def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels, evidence):
+def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels, evidence, *, contrast=False):
     """Bounded normal scrolling; no force click, sort retries or account changes."""
     samples=[]
     started=time.monotonic()
@@ -536,7 +554,7 @@ def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels
             return "ACCESS_RESTRICTED_STOPPED" if blocked(page) else "REVIEW_CONTEXT_LOST"
         ids,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_HEAD)
         samples.append((ids,labels))
-        check=behavioral_newest_evidence(before_ids,before_labels,samples)
+        check=behavioral_newest_evidence(before_ids,before_labels,samples,contrast=contrast)
         if evidence is not None:
             evidence.append(dict(stage="behavioral_order",round=round_no,**check))
         if check["verified"]:
@@ -591,6 +609,42 @@ def verify_newest_sort(page, store_key, reviews, evidence=None):
         return failure()
     record("before_selection")
     before_unmarked = all_sort_options_unmarked(sort_menu_evidence(page))
+    contrast_observed=False
+    if before_unmarked and not displayed_age_evidence(before_labels)["clear_inversions"]:
+        # A monotonic/small relevance head cannot distinguish a Newest action.
+        # Use one ordinary visible alternative, then restore Newest below.
+        # This is a bounded contrast experiment, never a selected-state claim.
+        lowest = page.locator('[role="menuitemradio"],[role="radio"],[role="option"],[role="menuitem"]')
+        lowest = lowest.filter(visible=True).filter(has_text=re.compile(r"^Lowest rating$",re.I))
+        if lowest.count()==1:
+            lowest.first.click(timeout=5000)
+            page.wait_for_timeout(2500)
+            if not context_ok():
+                return failure()
+            contrast_ids,contrast_dates=ordered_date_sample(page)
+            page.wait_for_timeout(1800)
+            stable_ids,stable_dates=ordered_date_sample(page)
+            if not context_ok():
+                return failure()
+            contrast_ok=(bool(contrast_ids) and contrast_ids==stable_ids and contrast_dates==stable_dates
+                         and bool(before_head) and contrast_ids[0]!=before_head[0]
+                         and not ordered_extension(before_head,contrast_ids)
+                         and newest_menu_item(page) is None
+                         and (displayed_age_evidence(contrast_dates)["clear_inversions"]>0
+                              or displayed_age_evidence(contrast_dates)["displayed_order_consistent"]))
+            if evidence is not None:
+                evidence.append(dict(stage="lowest_rating_contrast",stable_discriminating_head=contrast_ok,
+                                     date_evidence=displayed_age_evidence(stable_dates)))
+            if contrast_ok:
+                contrast_observed=True
+                before_head,before_labels=stable_ids,stable_dates
+            if sorts.count()!=1 or newest_menu_item(page) is not None:
+                return "NEWEST_SORT_CONTROL_UNVERIFIED"
+            sorts.first.click(timeout=5000)
+            page.wait_for_timeout(1000)
+            if not context_ok():
+                return failure()
+            before_unmarked=all_sort_options_unmarked(sort_menu_evidence(page))
     clicked_and_closed = False
     option = newest_menu_item(page)
     if option is None:
@@ -628,7 +682,7 @@ def verify_newest_sort(page, store_key, reviews, evidence=None):
                          "date_evidence":displayed_age_evidence(after_labels)})
     if explicit:
         return "NEWEST_SORT_UI_VERIFIED"
-    return verify_behavioral_newest(page,store_key,reviews,before_head,before_labels,evidence)
+    return verify_behavioral_newest(page,store_key,reviews,before_head,before_labels,evidence,contrast=contrast_observed)
 
 
 def ordered_head(page):
