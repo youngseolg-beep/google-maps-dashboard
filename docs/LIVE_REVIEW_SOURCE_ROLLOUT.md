@@ -397,3 +397,135 @@ RLS로 보이는 행의 비트랜잭션 조회 결과이며 숨겨진 행까지�
 임시 복제본을 사용했다. Chrome은 정상 종료됐고 원본 integrity_check=ok였다.
 스케줄러는 비활성 상태를 유지하며 기존 GitHub writer/main/프로덕션 스키마와
 리뷰/연결 기록에는 어떤 변경도 하지 않았다.
+
+
+## 실행 133 중단 조사와 제한된 재개
+
+### 확인된 증거 / 확인할 수 없는 원인
+
+원본 checkpoint는 LOCALAPPDATA/SVReviewMaster/reports/
+append-20261130T005027Z-00f77a55.json이며 STOPPED, capture_mode=recent,
+crawl_run_id=133이었다. PARTIAL_APPEND_CONFIRMED 22, STORE_EXECUTION_ERROR 1,
+NOT_ATTEMPTED 34, MAPPING_HELD 3이다. Yogyakarta 내부 error_type은
+OperationalError, database_writes=UNKNOWN, 매장 처리 811.1초였다.
+최종 OSError에는 메시지/errno/발생 위치가 저장되지 않아 정확한 원인은
+복구할 수 없다. 조사 시간대의 Windows Application 이벤트 279개는 읽었지만
+Python/Chrome Application Error 또는 Windows Error Reporting 일치는 0이었다.
+System 이벤트 43개도 읽었고 관련 항목은 NTFS 98(12:42)과
+Kernel-Power 566(18:31) 두 정보 수준 이벤트뿐이었다. 이들이 종료 원인이라는
+증거는 없다. 별도 collector 로그 파일도 찾지 못했다. 디스크/메모리/네트워크/Google 중
+하나가 원인이라고 단정하지 않는다.
+
+전체 42,139초는 11시간 42분 19초다. 기존 배치에는 전체 deadline이 없었고
+recent 정렬 미확인 시 큰 historical backfill이 자동 시작될 수 있었다.
+PT4H는 Windows 태스크의 설정이며 CLI 배치 자체의 제한은 아니었다.
+이는 과도한 실행 시간의 확인된 설계 문제이지 OSError 원인 증명은 아니다.
+
+### Yogyakarta 영수증 대조 결과 — 재전송하지 않음
+
+원본 SQLite는 mode=ro로 열어 integrity_check=ok를 확인했다.
+전체 source_requests 2,420개, 미확정 result=NULL 0, local frontier 19개였다.
+Yogyakarta 요청 76개는 원격 receipt 76개의 요청/결과 digest와 모두 일치했다.
+이 매장의 전체 확정 영수증 outcome은 inserted 684, linked_legacy 43이었다.
+현재 재전송할 pending 요청은 0이며, 이번 조사에서 어떤 RPC도 호출하지 않았다.
+원래 run 133의 리뷰/영수증/연결/first_seen_run_id는 그대로다.
+
+향후 resume의 중단 매장은 먼저 모든 로컬 요청을 원격 receipt와 비교한다.
+receipt가 있으면 전체 JSON 요청/결과 일치를 확인하고 필요한 로컬 확인만 수행한다.
+확정됐던 receipt가 사라지거나 내용이 다르면 중단한다. 미확정 요청에 receipt가
+아직 없는 경우에만 기존 recover()의 GET 재확인 -> 같은 operation_id/원본 payload
+재생 경로를 사용한다. 네트워크 오류/비정상 응답을 receipt 부재로 간주하지 않는다.
+이 재생은 사용자가 명시적으로 --commit 재개를 실행했을 때만 가능하다.
+
+### 재개 범위와 명령 (이번 작업에서 수집 실행하지 않음)
+
+현재 실제 checkpoint와 등록 목록으로 select_resume_tasks를 읽기 전용 검증했다.
+선택 35개, 첫 매장 Yogyakarta, receipt preflight 1개,
+미시도 34개 포함, 완료된 부분 수집 22개와 보류 3개 제외였다.
+
+    $checkpoint = Join-Path $env:LOCALAPPDATA 'SVReviewMaster/reports/append-20261130T005027Z-00f77a55.json'
+    # scope 확인만: 브라우저/복구/쓰기 없이 종료. 기존 backend 설정을 사용한다.
+    python -B scraper/local_review_append_batch.py --target-url https://fourqytbdjxlpwzgvphy.supabase.co --mode backfill --resume-from $checkpoint --plan-only
+    # 승인된 별도 historical 재개 작업에서만:
+    $env:SV_REVIEW_PILOT_EXCLUSIVE = '1'
+    python -B scraper/local_review_append_batch.py --target-url https://fourqytbdjxlpwzgvphy.supabase.co --mode backfill --resume-from $checkpoint --batch-seconds 12600 --store-seconds 1800 --commit
+
+키를 위 명령행에 넣거나 채팅으로 전달하지 않는다. 기존 승인된 로컬 backend
+설정을 사용한다. --plan-only는 영수증 대조를 실행하지 않았음을 명시해 출력한다.
+실제 receipt preflight는 commit/dry-run store 초기화에서 쓰기보다 먼저 수행된다.
+
+재개는 새 checkpoint와 새 crawl_run을 만든다. 부모 파일은 덮어쓰지 않으며
+경로/SHA256/원래 실행 ID를 로컬 lineage로 기록한다. 같은 batch lock을 획득한
+뒤에도 부모 SHA가 동일한지 재확인한다. 이 SHA는 변조 방지 서명이 아니다.
+현재 UUID/매장명/국가 및 있으면 place pair를 검증하고 변경되면 중단한다.
+구 checkpoint에는 place pair가 없으므로 원래 URL을 완전히 대조할 수는 없지만
+수집 직전 기존 verified_db_store가 현재 UUID와 listing identity를 재검증한다.
+
+완료된 bounded PARTIAL 결과도 이번 resume에서는 재실행하지 않는다. 더 오래된
+backlog를 계속 처리하려면 나중에 해당 매장을 명시적으로 backfill 선택한다.
+접근 제한으로 중단된 report는 사람의 확인 없이 resume할 수 없다.
+후속 시간 예산 중단 시 새 report를 --resume-from으로 사용하며 원본 133은 보존한다.
+
+### Daily / historical 작업 분리와 시간 제한
+
+- 기본 mode는 recent이다. Scheduler RunAppend는 recent + batch 12600초 +
+  store 180초만 전달한다. local frontier/DB baseline이 없으면 BASELINE_REQUIRED /
+  NOT_CHECKED로 남기고 historical bootstrap을 자동 시작하지 않는다.
+- Daily에서 정렬이 불명확해도 자동 backfill하지 않는다. source identity,
+  Newest 검증, receipt/recovery, backlog 저장 및 committed baseline 조건은 유지한다.
+- Historical은 명시적인 --mode backfill 수동 작업이다. 자동 트리거를 추가하지
+  않았으며 기본 store 1800초, batch 12600초다. 새 스케줄 작업은 만들지 않았다.
+- 메타데이터 읽기/스트리밍/본문 감사/POST 전 deadline을 확인한다.
+  이미 진행 중인 bounded I/O는 timeout까지 끝날 수 있으므로 4시간 중 30분을
+  cleanup/보고 여유로 남긴다. 이는 모든 OS hang을 강제로 종료하는 watchdog이
+  아니며 Windows 태스크의 PT4H 최종 제한은 그대로다.
+- 최대 3매장 또는 1800초마다 같은 전용 프로필로 Chrome context를 정상 재시작한다.
+  authentication profile을 복사/내보내지 않는다. 원래 batch OS lock은 유지한다.
+- 한 매장의 정상 시간 한도 종료는 observed/confirmed 결과와 backlog를 보존하는
+  PARTIAL bounded pass다. frontier는 전진하지 않는다. backfill 진도 통계만
+  pending 요청이 없을 때 기록할 수 있다. 미확정 쓰기는 여전히 전체 실행을 중단한다.
+
+### 앞으로 남기는 오류 정보와 checkpoint
+
+오류 JSON은 단계, exception class, errno/winerror, SQLite code/name,
+제한된 file/function/line stack을 남긴다. 예외 메시지/SQL/HTTP URL/키/본문/작성자는
+저장하지 않는다. 알려진 SQLite 고정 문구 몇 개만 allowlist로 기록한다.
+store 오류와 browser close/최종 crawl_runs 오류를 별도로 보존해 후속 오류가
+원래 오류를 가리지 않게 한다. stdout가 끊겨도 가능한 한 로컬 checkpoint를 남긴다.
+최상위 실패는 reports/failure-<random>.json에도 sanitized 정보 저장을 시도한다.
+디스크 자체가 쓰기 불능이면 이 보조 기록도 실패할 수 있다.
+
+checkpoint는 flush/fsync 후 atomic replace한다. 일시적인 PermissionError에는
+최대 3회만 파일 교체를 재시도하고, disk-full 등 다른 OSError는 숨기지 않는다.
+교체 실패 시 기존 checkpoint를 지키며 영수증은 별도로 보존한다.
+이전 파일이 최신 완료 정보를 담지 못한 경우 재관측 자체를 완전히 피할 수는
+없지만, 기존 source ID/RPC/영수증이 재삽입과 데이터 변경을 막는다.
+
+### 태국 매핑 보류의 정확한 이유
+
+- Saemaeul Bangkok Siam: c7443830-3972-4f58-adaf-2fae1c3617f9
+- Saemaeul Thailand: 6e9182c4-c11f-491a-a31f-b479da744649
+- 두 URL 모두 0x30e29f07225ca6c7:0x5f5dc0b64eff0693 /
+  g/11rghd7fwy를 가리킨다. 따라서 둘 다 DUPLICATE_PLACE_MAPPING이다.
+  어느 store를 대표로 유지할지 프로덕션 registry 승인이 필요하며 이번에는
+  URL/활성 상태/기존 리뷰를 수정하지 않았다.
+- 세 번째 보류는 Mongolian Saemaeul Ayud의
+  SHORT_LINK_REQUIRES_VERIFIED_CANONICAL_URL이다. 기존 제안의 Naadam
+  리디렉션 문제도 별도 승인 없이는 자동 적용하지 않는다.
+
+이번 작업은 생산 수집, 원격 POST/PATCH/RPC, schema 변경, main 변경 또는
+스케줄러 활성화를 실행하지 않았다. 복구/중단/재개/시간 제한/원자성 검증의
+쓰기 테스트는 격리 PostgreSQL/PostgREST의 합성 데이터로만 실행한다.
+
+
+격리 검증 결과: 전체 Python 회귀 154개 중 Windows에서 116개가 통과했고
+DB 전용 38개는 임시 PostgreSQL/PostgREST에서 통과했다. 대상 writer suite는
+65개이며 Windows 전용/Node/DB 조건을 나눠 모두 실행했다.
+새 테스트는 부모 checkpoint 선택/변경 검증, 완료/보류 제외, 세션 회전,
+미시도 보존, KeyboardInterrupt와 cleanup 오류, 민감 정보 없는 errno 기록,
+파일 교체 재시도/실패 시 이전 파일 보존, 응답 유실 receipt-only 복구,
+확정 receipt 누락 차단, deadline 후 POST 차단, daily bootstrap 분리,
+bounded backfill 진도만 저장하고 frontier는 유지하는 경로를 포함한다.
+기존 dashboard 9개와 실제 합성 crawl_runs -> dashboard 연동, 오프라인 QA,
+Python 45파일 및 PowerShell 문법, git diff --check도 통과했다.
+프로덕션 35매장 재개 실행 자체는 하지 않았다.

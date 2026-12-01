@@ -56,8 +56,9 @@ def acceptance_rejection(raw, evidence):
 
 class SourceWriter:
     """Actual append path: atomic source links/rows/receipts, durable retries."""
-    def __init__(self, config, store, journal_path, *, commit, run_id=None):
+    def __init__(self, config, store, journal_path, *, commit, run_id=None, deadline=None, verify_receipts=False):
         self.store, self.commit, self.run_id = store, commit, run_id
+        self.deadline=deadline
         self.journal = AttemptJournal(journal_path)
         self.outcomes = Counter()
         self.recovered_outcomes = Counter()
@@ -67,8 +68,10 @@ class SourceWriter:
         try:
             if config is not None:
                 self.journal.bind_backend(config[0])
+            if verify_receipts:
+                self.reconcile_store_receipts()
             self.recover()
-            self.history = history_snapshot(config, store)
+            self.history = history_snapshot(config,store,deadline=deadline) if deadline is not None else history_snapshot(config,store)
             self.links = self.read_rows('review_source_links', 'source_hash,review_id', 'source_hash.asc')
             self.known = {row['source_hash'] for row in self.links}
             self.linked_rows = {row['review_id'] for row in self.links}
@@ -89,6 +92,7 @@ class SourceWriter:
         self.deferred_seen = set()
 
     def collect_window(self, page, reviews, store_key, *, recent):
+        probe.check_collection_deadline(self.deadline)
         ids = page.locator('.jftiEf').evaluate_all(
             "cards => cards.map(c => c.getAttribute('data-review-id'))")
         if any(not isinstance(identity,str) or not identity for identity in ids) or len(set(ids)) != len(ids):
@@ -117,7 +121,8 @@ class SourceWriter:
             _, before = probe.audit_loaded_fields(page,len(chosen),include_records=True,selected_ids=chosen)
             evidence = {}
             audit = probe.audit_body_sample(page,store_key,reviews,limit=len(chosen),
-                deadline=time.monotonic()+probe.COUNT_BODY_SECONDS,evidence_sink=evidence,selected_ids=chosen)
+                deadline=min(time.monotonic()+probe.COUNT_BODY_SECONDS,self.deadline) if self.deadline is not None
+                         else time.monotonic()+probe.COUNT_BODY_SECONDS,evidence_sink=evidence,selected_ids=chosen)
             if audit['context_lost'] or audit['identity_mismatch']:
                 raise ValueError('STREAM_CONTEXT_LOST')
             _, after = probe.audit_loaded_fields(page,len(chosen),include_records=True,selected_ids=chosen)
@@ -125,6 +130,7 @@ class SourceWriter:
             actual_meta = {r['source_id']:(r['author'],r['rating'],r['date_label']) for r in after}
             if set(original_meta) != chosen or original_meta != actual_meta:
                 raise ValueError('STREAM_METADATA_CHANGED')
+            probe.check_collection_deadline(self.deadline)
             self.append(after,evidence)
         self.raw_seen.update(fresh)
         return dict(observed=len(self.observed), committed=sum(h in self.known for h in self.observed),
@@ -136,7 +142,7 @@ class SourceWriter:
         frontier=getattr(self,'daily_frontier',None)
         return bool(frontier and observed_frontier_reached(frontier['head'],self.observed))
 
-    def save_progress(self, *, newest_verified=False, complete=False, finished=False):
+    def save_progress(self, *, newest_verified=False, complete=False, finished=False, bounded_stop=False):
         if not self.commit:
             return {}
         frontier=getattr(self,'daily_frontier',None)
@@ -144,7 +150,7 @@ class SourceWriter:
         advance=(finished and newest_verified and len(self.observed)>=MIN_OVERLAP
                  and not self.journal.pending_requests(self.store['id'])
                  and (complete or reached or (frontier is None and self.baseline is None)))
-        if self.backfill_active and finished and not self.journal.pending_requests(self.store['id']):
+        if self.backfill_active and (finished or bounded_stop) and not self.journal.pending_requests(self.store['id']):
             self.journal.record_backfill_progress(self.store['id'],self.backfill_previous,len(self.observed),
                 reconcile_next=not self.backfill_previous['reconcile_next'] and
                     (complete or len(self.observed)<=self.backfill_previous['max_observed']))
@@ -161,6 +167,7 @@ class SourceWriter:
     def read_rows(self, table, columns, order):
         rows = []
         while True:
+            probe.check_collection_deadline(self.deadline)
             page = production.supabase_request('GET', table, query={
                 'store_id':'eq.'+self.store['id'], 'select':columns,
                 'order':order, 'limit':'500', 'offset':str(len(rows))})
@@ -171,6 +178,7 @@ class SourceWriter:
                 return rows
 
     def request(self, request):
+        probe.check_collection_deadline(self.deadline)
         operation = self.journal.prepare_request(request)
         # Reconcile the receipt before retrying the identical transactional RPC.
         receipts = production.supabase_request('GET', 'review_source_receipts', query={
@@ -183,9 +191,33 @@ class SourceWriter:
                 raise ValueError('SOURCE_RECEIPT_CONFLICT')
             result = receipts[0]['result']
         else:
+            probe.check_collection_deadline(self.deadline)
             result = production.supabase_request('POST', 'rpc/append_review_sources', body=request)
         self.journal.confirm_request(request, result)
         return result
+
+    def reconcile_store_receipts(self):
+        """Receipt GETs and local confirmation only; no RPC or remote mutations."""
+        local=self.journal.store_requests(self.store['id'])
+        rows=self.read_rows('review_source_receipts','operation_id,request,result','operation_id.asc')
+        remote={row['operation_id']:row for row in rows}
+        if len(remote)!=len(rows):
+            raise ValueError('SOURCE_RECEIPT_DUPLICATE_RESPONSE')
+        for envelope,result in local:
+            op=envelope['p_operation_id']
+            receipt=remote.get(op)
+            if receipt is None:
+                if result is not None:
+                    raise ValueError('SOURCE_CONFIRMED_RECEIPT_MISSING')
+                continue  # Existing recover() will recheck before any immutable replay.
+            if receipt['request']!=dict(items=envelope['p_items'],finalize=envelope['p_finalize']):
+                raise ValueError('SOURCE_RECEIPT_CONFLICT')
+            if result is not None and result!=receipt['result']:
+                raise ValueError('SOURCE_RECEIPT_CONFLICT')
+            if result is None:
+                self.journal.confirm_request(envelope,receipt['result'])
+                self.recovered_operations+=1
+                self.recovered_outcomes.update(x['status'] for x in receipt['result']['outcomes'])
 
     def recover(self):
         pending = self.journal.pending_requests(self.store['id'])
@@ -347,8 +379,8 @@ def backend_config(target):
     return base, key, token
 
 
-def history_snapshot(config, store):
-    rows = probe.load_visible_history(config, store)
+def history_snapshot(config, store, *, deadline=None):
+    rows = probe.load_visible_history(config,store,deadline=deadline) if deadline is not None else probe.load_visible_history(config,store)
     keys = {}
     for row in rows:
         key = row.get("review_key")

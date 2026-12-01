@@ -116,6 +116,12 @@ class AttemptJournal:
                 raise ValueError('JOURNAL_REQUEST_CONFLICT')
         return operation
 
+    def store_requests(self,store_id):
+        self.pending_requests(store_id)  # Initialize the legacy lazy table if absent.
+        return [(json.loads(payload),json.loads(result) if result else None)
+                for payload,result in self.db.execute(
+                    'SELECT payload,result FROM source_requests WHERE store_id=? ORDER BY rowid',(store_id,))]
+
     def pending_requests(self, store_id):
         # Initialize the table even on a fresh process with no prepared request.
         with self.db:

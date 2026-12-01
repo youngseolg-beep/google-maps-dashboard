@@ -217,6 +217,131 @@ try {
             self.assertFalse(pilot.probe.behavioral_newest_evidence(before,labels,samples,contrast=True)['verified'])
 
 
+
+    def resume_fixture(self):
+        tasks=[dict(store_id=str(uuid4()),name='Fixture '+str(i),country='Synthetic',pair='pair'+str(i),hold_reason=None) for i in range(5)]
+        statuses=['PARTIAL_APPEND_CONFIRMED','NOT_ATTEMPTED','STORE_EXECUTION_ERROR','MAPPING_HELD','DAILY_COMPLETE']
+        report=dict(mode='APPEND',capture_mode='recent',state='STOPPED',backend='fixture',
+            stores=[dict(store_id=t['store_id'],store=t['name'],country=t['country'],place_pair=t['pair'],status=status,
+                         database_writes='UNKNOWN' if status=='STORE_EXECUTION_ERROR' else False)
+                    for t,status in zip(tasks,statuses)])
+        return tasks,report
+
+    def test_resume_skips_completed_and_held_prioritizes_interrupted(self):
+        tasks,report=self.resume_fixture()
+        selected,reconcile=batch.select_resume_tasks(tasks,report,'backfill','fixture')
+        self.assertEqual([t['store_id'] for t in selected],[tasks[2]['store_id'],tasks[1]['store_id']])
+        self.assertEqual(reconcile,{tasks[2]['store_id']})
+        self.assertEqual(report['stores'][0]['status'],'PARTIAL_APPEND_CONFIRMED')
+        changed=deepcopy(tasks);changed[2]['pair']='different'
+        with self.assertRaisesRegex(ValueError,'MAPPING_CHANGED'):
+            batch.select_resume_tasks(changed,report,'backfill','fixture')
+        with self.assertRaisesRegex(ValueError,'SCOPE_INVALID'):
+            batch.select_resume_tasks(tasks,report,'backfill','other backend')
+        report['stores'][2]['status']='ACCESS_RESTRICTED_STOPPED'
+        with self.assertRaisesRegex(ValueError,'MANUAL_REVIEW'):
+            batch.select_resume_tasks(tasks,report,'recent','fixture')
+
+    def test_bounded_sessions_and_global_budget_leave_remaining_unattempted(self):
+        tasks,_=self.resume_fixture()
+        contexts=[Mock(),Mock()]
+        pw=Mock();pw.chromium.launch_persistent_context.side_effect=contexts
+        results=[dict(status='NOT_ATTEMPTED') for _ in tasks]
+        now=[0]
+        def run(*args,**kwargs):
+            self.assertTrue(kwargs['daily_only'])
+            self.assertLessEqual(kwargs['deadline'],100)
+            now[0]+=1
+            return dict(status='DAILY_COMPLETE',database_writes=False)
+        def sleep(seconds):now[0]+=seconds
+        with patch.object(batch,'run_store',side_effect=run),patch.object(batch,'isolate_store_pages',return_value={'open_pages':1}),patch.object(batch,'safe_emit',return_value=None):
+            stop=batch.execute_stores(pw,'profile',None,tasks,results,True,1,'recent',Mock(),
+                deadline=100,store_seconds=2,clock=lambda:now[0],sleep=sleep)
+        self.assertIsNone(stop)
+        self.assertEqual(pw.chromium.launch_persistent_context.call_count,2)
+        for context in contexts:context.close.assert_called_once()
+        results=[dict(status='NOT_ATTEMPTED') for _ in tasks]
+        pw.reset_mock()
+        stop=batch.execute_stores(pw,'profile',None,tasks,results,True,1,'recent',Mock(),
+            deadline=5,store_seconds=2,clock=lambda:6,sleep=Mock())
+        self.assertEqual(stop,'BATCH_TIME_BUDGET')
+        pw.chromium.launch_persistent_context.assert_not_called()
+        self.assertTrue(all(r['status']=='NOT_ATTEMPTED' for r in results))
+
+    def test_interruption_checkpoint_and_cleanup_error_preserve_primary_failure(self):
+        tasks,_=self.resume_fixture()
+        results=[dict(status='NOT_ATTEMPTED') for _ in tasks]
+        pw=Mock();context=pw.chromium.launch_persistent_context.return_value
+        context.close.side_effect=OSError(5,'sensitive-token reviewer text')
+        checkpoint=Mock()
+        with patch.object(batch,'run_store',side_effect=KeyboardInterrupt),patch.object(batch,'safe_emit',return_value=None):
+            with self.assertRaises(KeyboardInterrupt):
+                batch.execute_stores(pw,'profile',None,tasks,results,True,1,'backfill',checkpoint,
+                    deadline=100,store_seconds=20,clock=lambda:0,sleep=Mock())
+        self.assertEqual(results[0]['status'],'INTERRUPTED')
+        self.assertEqual(results[0]['database_writes'],'UNKNOWN')
+        self.assertEqual(results[1]['status'],'NOT_ATTEMPTED')
+        detail=checkpoint.call_args.args[1][0]
+        self.assertEqual(detail['errno'],5)
+        self.assertNotIn('sensitive-token',json.dumps(detail))
+        self.assertNotIn('reviewer text',json.dumps(detail))
+
+    def test_error_codes_are_preserved_without_messages_or_secrets(self):
+        import sqlite3
+        error=sqlite3.OperationalError('database is locked')
+        error.sqlite_errorcode=5;error.sqlite_errorname='SQLITE_BUSY'
+        detail=pilot.probe.sanitized_error(error,'journal')
+        self.assertEqual(detail['sqlite_errorname'],'SQLITE_BUSY')
+        self.assertEqual(detail['sqlite_reason'],'database is locked')
+        with patch('builtins.print',side_effect=BrokenPipeError(32,'credential reviewer-body')):
+            detail=batch.safe_emit('prefix',{'payload':'do not log'})
+        self.assertEqual(detail['errno_name'],'EPIPE')
+        self.assertNotIn('credential',json.dumps(detail))
+
+    def test_atomic_checkpoint_retries_sharing_error_but_preserves_previous_on_disk_error(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'report.json'
+            batch.discovery.checkpoint(path,{'version':1})
+            replace=os.replace
+            calls=[0]
+            def sharing(*args):
+                calls[0]+=1
+                if calls[0]<3:raise PermissionError(errno.EACCES,'temporary sharing')
+                return replace(*args)
+            with patch.object(batch.discovery.os,'replace',side_effect=sharing),patch.object(batch.discovery.time,'sleep'):
+                batch.discovery.checkpoint(path,{'version':2})
+            self.assertEqual(json.loads(path.read_text())['version'],2)
+            with patch.object(batch.discovery.os,'replace',side_effect=OSError(errno.ENOSPC,'disk full')):
+                with self.assertRaises(OSError):batch.discovery.checkpoint(path,{'version':3})
+            self.assertEqual(json.loads(path.read_text())['version'],2)
+
+
+
+    @unittest.skipUnless(os.name=='nt','Windows CLI')
+    def test_resume_plan_only_actual_cli_never_launches_browser_or_writes(self):
+        tasks,report=self.resume_fixture()
+        for i,t in enumerate(tasks):t['key']='fixture-'+str(i)
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'parent.json';path.write_text(json.dumps(report))
+            def read_only(method,*args,**kwargs):
+                self.assertEqual(method,'GET')
+                return []
+            with patch.object(sys,'argv',['batch','--target-url','https://fixture.supabase.co','--resume-from',str(path),'--mode','backfill','--plan-only']), \
+                 patch.object(pilot,'backend_config',return_value=('fixture','fixture','')), \
+                 patch.object(batch.discovery,'load_active_stores',return_value=[]), \
+                 patch.object(batch.discovery,'build_registered_plan',return_value=tasks), \
+                 patch.object(production,'supabase_request',side_effect=read_only), \
+                 patch.object(batch,'safe_emit') as output,patch.object(batch,'run_store') as run:
+                self.assertEqual(batch.main(),0)
+            run.assert_not_called()
+            planned=output.call_args.args[1]
+            self.assertEqual(len(planned['targets']),2)
+            self.assertFalse(planned['browser_launched'])
+            self.assertFalse(planned['database_writes'])
+            self.assertEqual(json.loads(path.read_text()),report)
+
+
     def sort_samples(self):
         before=['old'+str(i) for i in range(8)]
         before_dates=['2 years ago','a week ago']+['a month ago']*6
@@ -919,6 +1044,71 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         writer.save_progress(finished=True,complete=True)
         self.assertEqual(writer.journal.backfill_progress(self.store['id']),before)
         self.assertIsNone(writer.journal.frontier(self.store['id']))
+
+
+
+    def test_resume_receipt_preflight_confirms_lost_response_without_any_rpc(self):
+        writer=self.writer();raw=card('preflight-lost')
+        api=self.api
+        def lost(method,table,**kwargs):
+            result=api(method,table,**kwargs)
+            if table=='rpc/append_review_sources':raise OSError('response lost')
+            return result
+        with patch.object(production,'supabase_request',side_effect=lost):
+            with self.assertRaises(OSError):writer.append([raw],evidence([raw]))
+        before=self.saved()
+        self.assertEqual(len(writer.journal.pending_requests(self.store['id'])),1)
+        def reads_only(method,table,**kwargs):
+            self.assertEqual(method,'GET')
+            return api(method,table,**kwargs)
+        with patch.object(production,'supabase_request',side_effect=reads_only):
+            recovered=pilot.SourceWriter(None,self.store,Path(self.tmp.name)/'journal.sqlite3',commit=False,verify_receipts=True)
+            self.writers.append(recovered)
+        self.assertEqual(recovered.recovered_operations,1)
+        self.assertEqual(recovered.journal.pending_requests(self.store['id']),[])
+        self.assertEqual(self.saved(),before)
+
+    def test_confirmed_missing_receipt_blocks_resume_without_retry(self):
+        writer=self.writer();raw=card('confirmed-missing')
+        writer.append([raw],evidence([raw]))
+        before=self.saved()
+        read=pilot.SourceWriter.read_rows
+        def missing(w,table,*args):
+            return [] if table=='review_source_receipts' else read(w,table,*args)
+        with patch.object(pilot.SourceWriter,'read_rows',missing):
+            with self.assertRaisesRegex(ValueError,'SOURCE_CONFIRMED_RECEIPT_MISSING'):
+                pilot.SourceWriter(None,self.store,Path(self.tmp.name)/'journal.sqlite3',commit=True,verify_receipts=True)
+        self.assertEqual(self.saved(),before)
+
+    def test_expired_budget_cannot_prepare_post_or_advance_frontier(self):
+        writer=self.writer();writer.deadline=0;raw=card('expired')
+        with self.assertRaises(pilot.probe.CollectionBudgetExpired):writer.append([raw],evidence([raw]))
+        self.assertEqual(self.saved(),[])
+        self.assertEqual(writer.journal.pending_requests(self.store['id']),[])
+        self.assertIsNone(writer.journal.frontier(self.store['id']))
+
+    def test_daily_without_baseline_defers_to_explicit_backfill_without_browser(self):
+        task=dict(key='daily-baseline',store_id=self.store['id'],name=self.store['store_name'],country='Synthetic',
+                  pair='fixture',url='https://www.google.com/maps/place/fixture')
+        (Path(self.tmp.name)/'SVReviewMaster').mkdir()
+        with patch.dict(os.environ,LOCALAPPDATA=self.tmp.name),patch.object(pilot.probe,'verified_db_store',return_value=self.store),patch.object(pilot.probe,'run_once') as capture:
+            result=batch.run_store(Mock(),None,task,True,1,mode='recent',daily_only=True)
+        capture.assert_not_called()
+        self.assertEqual(result['status'],'BASELINE_REQUIRED')
+        self.assertEqual(self.saved(),[])
+        row=batch.status_for_run(task,result)
+        self.assertEqual(row['collection_status'],'NOT_CHECKED')
+
+
+
+    def test_bounded_stop_records_backfill_progress_without_daily_advancement(self):
+        writer=self.writer();writer.backfill_active=True
+        writer.observed=[f'{i:064x}' for i in range(30)]
+        result=writer.save_progress(finished=False,bounded_stop=True,newest_verified=True)
+        self.assertEqual(result['backfill_max_observed'],30)
+        self.assertFalse(result['observed_frontier_saved'])
+        self.assertIsNone(writer.journal.frontier(self.store['id']))
+        self.assertEqual(len(writer.journal.backlog(self.store['id'])),30)
 
 
     def run_sorted_batch(self, status, historical=False):

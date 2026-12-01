@@ -194,7 +194,7 @@ switch ($Action) {
             $env:PYTHONIOENCODING = 'utf-8'
             Push-Location $RepoRoot
             try {
-                & $config.python -B (Join-Path $PSScriptRoot 'local_review_append_batch.py') --target-url $config.target_url --mode recent --commit *> $log
+                & $config.python -B (Join-Path $PSScriptRoot 'local_review_append_batch.py') --target-url $config.target_url --mode recent --batch-seconds 12600 --store-seconds 180 --commit *> $log
                 $code = $LASTEXITCODE
             } finally { Pop-Location }
         } finally {

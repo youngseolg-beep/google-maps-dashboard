@@ -278,8 +278,18 @@ def checkpoint(path, report):
     """Atomic aggregate-only local log; no source IDs, credentials or bodies."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    with temporary.open("w",encoding="utf-8") as handle:
+        json.dump(report,handle,ensure_ascii=False,indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    for attempt in range(3):
+        try:
+            os.replace(temporary,path)
+            return
+        except PermissionError:
+            if attempt==2:
+                raise
+            time.sleep(0.2*(attempt+1))
 
 
 def run_batch(tasks, launch, mode, persist, *, maps_language="profile", retry_metadata=None):

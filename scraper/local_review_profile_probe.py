@@ -40,6 +40,42 @@ SEARCH_INPUT = (
 )
 
 
+class CollectionBudgetExpired(RuntimeError):
+    """A safe collection boundary, never evidence of a failed database write."""
+
+
+def check_collection_deadline(deadline):
+    if deadline is not None and time.monotonic()>=deadline:
+        raise CollectionBudgetExpired("COLLECTION_TIME_BUDGET")
+
+
+def sanitized_error(exc,stage):
+    """Actionable codes and stack locations only; never messages, locals or URLs."""
+    import traceback
+    import errno
+    def codes(error):
+        result=dict(error_type=type(error).__name__)
+        for key in ('errno','winerror','sqlite_errorcode'):
+            value=getattr(error,key,None)
+            if type(value) is int:result[key]=value
+        name=getattr(error,'sqlite_errorname',None)
+        if isinstance(name,str) and re.fullmatch(r'[A-Z_]+',name):result['sqlite_errorname']=name
+        if type(getattr(error,'errno',None)) is int:
+            result['errno_name']=errno.errorcode.get(error.errno,'UNKNOWN')
+        known={'database is locked','database table is locked','disk I/O error',
+               'database or disk is full','unable to open database file','attempt to write a readonly database'}
+        if str(error) in known:result['sqlite_reason']=str(error)
+        return result
+    result=dict(stage=stage,**codes(exc))
+    result['frames']=[dict(file=Path(f.filename).name,function=f.name,line=f.lineno)
+                      for f in traceback.extract_tb(exc.__traceback__)[-8:]]
+    causes=[];cause=exc.__cause__ or exc.__context__
+    while cause is not None and len(causes)<3:
+        causes.append(codes(cause));cause=cause.__cause__ or cause.__context__
+    if causes:result['causes']=causes
+    return result
+
+
 def page_summary(page):
     """Safe UI counts only; never include account names, review text or URLs."""
     return page.evaluate(r"""() => {
@@ -1500,13 +1536,14 @@ def verified_db_store(config, store_key):
     return row
 
 
-def load_visible_history(config, store):
+def load_visible_history(config, store, *, deadline=None):
     """Require consistent exact count and distinct row IDs across pages.
 
     This is not a transactional snapshot or proof of unrestricted RLS access.
     """
     rows, ids, expected = [], set(), None
     while True:
+        check_collection_deadline(deadline)
         batch, total = audit_db_get(config, "reviews", {
             "select": "id,store_id,store_name,author,rating,text,review_text,date,relative_date,review_date,review_key,has_text",
             "store_id": "eq." + str(store["id"]), "order": "id.asc",
@@ -1911,7 +1948,7 @@ def maps_language_url(url, language):
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(query), p.fragment))
 
 
-def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False):
+def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True):
     report = {"status": "NOT_STARTED", "phase": "select_startup_tab",
               "overview_selected": False,
               "reviews_selected": False, "initial_unique": 0,
@@ -1993,6 +2030,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 report["status"] = failure
                 return report
         else:
+            check_collection_deadline(deadline)
             report["phase"] = "open_configured_store"
             report["entry_method"] = "repository_store_url"
             page.goto(maps_language_url(STORE_CONFIG[store_key]["url"], maps_language), wait_until="domcontentloaded", timeout=45000)
@@ -2007,10 +2045,13 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 report["status"] = "PLACE_NOT_VERIFIED"
                 return report
 
+        check_collection_deadline(deadline)
         report["phase"] = "find_overview_tab"
         overview = find_visible_tab(page, OVERVIEW_TAB)
+        check_collection_deadline(deadline)
         report["phase"] = "find_reviews_tab"
         reviews = find_visible_tab(page, REVIEW_TAB)
+        check_collection_deadline(deadline)
         report["phase"] = "verify_selected_tab"
         overview_label = overview.inner_text().strip()
         reviews_label = reviews.inner_text().strip()
@@ -2040,6 +2081,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             report["total_entry_path"] = "reviews_direct"
         elif selected(overview):
             report["total_entry_path"] = "overview"
+            check_collection_deadline(deadline)
             report["phase"] = "read_overview_total"
             report["overview_total"] = displayed_total(page)
             if auto_total:
@@ -2058,12 +2100,14 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 if not selected(overview):
                     report["status"] = "ENTRY_TAB_NOT_VERIFIED"
                     return report
+                check_collection_deadline(deadline)
                 report["phase"] = "select_reviews"
                 reviews.click(timeout=5000)
         else:
             report["status"] = "ENTRY_TAB_NOT_VERIFIED"
             return report
 
+        check_collection_deadline(deadline)
         report["phase"] = "verify_reviews"
         for _ in range(15):
             if blocked(page):
@@ -2078,6 +2122,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             return report
 
         if newest_heads is not None:
+            check_collection_deadline(deadline)
             report["phase"] = "verify_newest_sort"
             report["newest_sort_evidence"] = []
             report["newest_sort_status"] = verify_newest_sort(page, store_key, reviews, report["newest_sort_evidence"])
@@ -2089,6 +2134,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             expected_total = overview_target
             total_source = "overview_rating_summary_rechecked"
             if expected_total is None:
+                check_collection_deadline(deadline)
                 report["phase"] = "read_reviews_total"
                 # Allow the rating summary to settle, without leaving Reviews.
                 for _ in range(8):
@@ -2137,6 +2183,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             count_round_limit, count_second_limit = scaled_count_budget(expected_total, count_round_limit, count_second_limit, scale_count_budget)
             report["count_round_limit"] = count_round_limit
             report["count_second_limit"] = count_second_limit
+        check_collection_deadline(deadline)
         report["phase"] = "wait_for_review_cards"
         def read_initial():
             if blocked(page):
@@ -2168,7 +2215,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             report["newest_sort_evidence"]=[]
             report["newest_sort_status"] = verify_newest_sort(page, store_key, reviews,report["newest_sort_evidence"])
             if not newest_sort_verified(report["newest_sort_status"]):
-                if (not stream_recent or blocked(page) or not same_place(page.url,store_key)
+                if (not stream_recent or not allow_stream_fallback or blocked(page) or not same_place(page.url,store_key)
                         or not selected(reviews) or newest_menu_item(page) is not None):
                     report["status"] = report["newest_sort_status"]
                     return report
@@ -2180,6 +2227,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             else:
                 report.update(effective_mode="recent",incremental_frontier_allowed=True)
             page.wait_for_timeout(1800)
+        check_collection_deadline(deadline)
         report["phase"] = "observe_initial_reviews"
         report["initial_unique"], _ = observe(page, seen, id_cache)
         recent_head = ordered_head(page) if recent_limit is not None else None
@@ -2188,6 +2236,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             return report
         report["observed_unique"] = len(seen)
         if newest_heads is not None:
+            check_collection_deadline(deadline)
             report["phase"] = "newest_order_sample"
             first = ordered_head(page)
             if not first:
@@ -2233,6 +2282,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                     report["newest_head_sample_verified"] = True
                     newest_heads.append(final[:30])
                     if newest_db_audit and len(newest_heads)==2 and newest_heads[0]==newest_heads[1]:
+                        check_collection_deadline(deadline)
                         report["phase"] = "newest_head_db_preview"
                         if blocked(page) or not same_place(page.url, store_key) or not selected(reviews):
                             report["status"] = "ACCESS_RESTRICTED_STOPPED" if blocked(page) else "REVIEW_CONTEXT_LOST"
@@ -2242,6 +2292,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         if len(dated_head)>MAX_COUNT_BODY_AUDIT:
                             report["status"] = "NEWEST_BODY_AUDIT_OUT_OF_SCOPE"
                             return report
+                        check_collection_deadline(deadline)
                         report["phase"] = "newest_head_body_audit"
                         body_evidence={}
                         body = audit_body_sample(page, store_key, reviews, limit=len(dated_head),
@@ -2261,6 +2312,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         if not prefix_ok or body_status in {"COUNT_BODY_CONTEXT_LOST","COUNT_BODY_INCOMPLETE"}:
                             report["status"] = "NEWEST_BODY_AUDIT_HELD"
                             return report
+                        check_collection_deadline(deadline)
                         report["phase"] = "newest_head_db_preview"
                         # Compare the frozen, body-audited prefix only. A unique
                         # appended tail is not audited and cannot become a candidate.
@@ -2300,6 +2352,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             report["status"] = "NEWEST_HEAD_SAMPLE_INCOMPLETE"
             return report
         if field_sample or body_sample or adapter_sample or db_sample:
+            check_collection_deadline(deadline)
             report["phase"] = "initial_field_sample"
             report["field_audit"] = audit_loaded_fields(page, len(seen))
             report["status"] = (
@@ -2308,6 +2361,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 else "FIELD_SAMPLE_GAPS"
             )
             if db_sample and report["status"] == "FIELD_SAMPLE_VERIFIED":
+                check_collection_deadline(deadline)
                 report["phase"] = "local_db_sample"
                 if blocked(page) or not same_place(page.url, store_key) or not selected(reviews):
                     report["status"] = "DB_SAMPLE_CONTEXT_UNVERIFIED"
@@ -2315,10 +2369,12 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 report["db_sample"] = compare_db_sample(page, store_key, len(seen))
                 report["status"] = report["db_sample"]["status"]
             if adapter_sample and report["status"] == "FIELD_SAMPLE_VERIFIED":
+                check_collection_deadline(deadline)
                 report["phase"] = "local_adapter_sample"
                 report["integration_sample"] = integration_sample(page, store_key, len(seen))
                 report["status"] = report["integration_sample"]["status"]
             if body_sample and report["status"] == "FIELD_SAMPLE_VERIFIED":
+                check_collection_deadline(deadline)
                 report["phase"] = "body_sample"
                 report["body_sample"] = audit_body_sample(page, store_key, reviews)
                 report["status"] = report["body_sample"]["status"]
@@ -2329,9 +2385,11 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
         stall_wait_used = False
         report["stall_observations"] = []
         scroll_started = time.monotonic()
+        check_collection_deadline(deadline)
         report["phase"] = "scroll_review_pane"
         max_rounds = count_round_limit if expected_total is not None else 8
         for i in range(1, max_rounds + 1):
+            check_collection_deadline(deadline)
             if blocked(page):
                 report["status"] = "ACCESS_RESTRICTED_STOPPED"
                 return report
@@ -2478,6 +2536,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 break
 
         report["elapsed_scroll_seconds"] = round(time.monotonic() - scroll_started, 1)
+        check_collection_deadline(deadline)
         report["phase"] = "final_depth_check"
         if blocked(page) or not same_place(page.url, store_key) or not selected(reviews):
             report["status"] = "ACCESS_RESTRICTED_STOPPED" if blocked(page) else "REVIEW_CONTEXT_LOST"
@@ -2519,6 +2578,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         or not order["displayed_order_consistent"]):
                     report["status"] = "RECENT_ORDER_OR_DEPTH_HELD"
                     return report
+            check_collection_deadline(deadline)
             report["phase"] = "window_body_audit"
             metrics, records = audit_loaded_fields(page, len(seen), include_records=True)
             if metrics["duplicate_cards"] or not verified_record_set(records, seen):
@@ -2561,6 +2621,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             report["status"] = "WINDOW_CAPTURE_FINISHED"
             return report
         if audit_fields and report["status"] == "EXPECTED_COUNT_MATCHED":
+            check_collection_deadline(deadline)
             report["phase"] = "audit_loaded_fields"
             if blocked(page) or not same_place(page.url, store_key) or not selected(reviews):
                 report["status"] = "FIELD_AUDIT_CONTEXT_UNVERIFIED"
@@ -2568,6 +2629,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             report["field_audit"] = audit_loaded_fields(page, len(seen))
             if report["field_audit"]["status"] != "REQUIRED_FIELDS_PRESENT":
                 report["status"] = "COUNT_MATCHED_FIELD_GAPS"
+            check_collection_deadline(deadline)
             report["phase"] = "final_field_audit"
         diagnostic_date_gaps = (count_body_audit and not count_db_audit
                                 and report["status"] == "COUNT_MATCHED_FIELD_GAPS"
@@ -2579,6 +2641,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                                and report["field_audit"]["unique_cards"] == len(seen)
                                and not report["field_audit"]["duplicate_cards"])
         if (count_db_audit or count_body_audit) and (report["status"] == "EXPECTED_COUNT_MATCHED" or diagnostic_date_gaps or targeted_field_gaps):
+            check_collection_deadline(deadline)
             report["phase"] = "count_matched_db_audit"
             if blocked(page) or not same_place(page.url, store_key) or not selected(reviews):
                 report["status"] = "COUNT_DB_AUDIT_CONTEXT_UNVERIFIED"
@@ -2587,6 +2650,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 report["status"] = "COUNT_DB_AUDIT_CARD_SET_UNVERIFIED"
                 return report
             if count_body_audit:
+                check_collection_deadline(deadline)
                 report["phase"] = "count_matched_body_audit"
                 _, before_records = audit_loaded_fields(page, len(seen), include_records=True)
                 same_set = verified_record_set(before_records, seen)
@@ -2644,6 +2708,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                                         else ("LOCAL_COUNT_BODY_CONTROL_GAPS" if evidence == "COUNT_BODY_CONTROL_GAPS"
                                               else "LOCAL_COUNT_BODY_EVIDENCE_LIMITED"))
                     return report
+            check_collection_deadline(deadline)
             report["phase"] = "count_matched_db_audit"
             report["db_sample"] = compare_db_sample(page, store_key, len(seen), expected_seen=seen)
             report["status"] = report["db_sample"]["status"]
@@ -2654,7 +2719,11 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
         return report
     except Exception as exc:
         report["error_type"] = type(exc).__name__
+        report["error_details"] = sanitized_error(exc,report.get("phase","probe"))
+        if isinstance(exc,CollectionBudgetExpired):
+            report["stop_reason"]="COLLECTION_TIME_BUDGET"
         report["status"] = (
+            "COLLECTION_TIME_BUDGET" if isinstance(exc,CollectionBudgetExpired) else
             "BROWSER_CONNECTION_LOST"
             if report["error_type"] == "TargetClosedError" else "PROBE_ERROR"
         )
