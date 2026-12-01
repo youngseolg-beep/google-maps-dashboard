@@ -529,3 +529,55 @@ bounded backfill 진도만 저장하고 frontier는 유지하는 경로를 포�
 기존 dashboard 9개와 실제 합성 crawl_runs -> dashboard 연동, 오프라인 QA,
 Python 45파일 및 PowerShell 문법, git diff --check도 통과했다.
 프로덕션 35매장 재개 실행 자체는 하지 않았다.
+
+
+
+## 명시적 daily frontier bootstrap — 프로덕션 수집 미실행
+
+일일 recent와 historical backfill 사이에 --mode bootstrap을 추가했다.
+아래는 향후 승인된 실행을 위한 절차이며 이번 개발 작업에서는 실행하지 않았다.
+
+    $checkpoint = Join-Path $env:LOCALAPPDATA 'SVReviewMaster/reports/append-20261130T005027Z-00f77a55.json'
+    # 같은 원본 checkpoint의 35개 매장 범위만 확인. 브라우저·복구·쓰기 없음.
+    python -B scraper/local_review_append_batch.py --target-url https://fourqytbdjxlpwzgvphy.supabase.co --resume-from $checkpoint --mode bootstrap --plan-only
+    # 별도 승인된 실행에서만:
+    python -B scraper/local_review_append_batch.py --target-url https://fourqytbdjxlpwzgvphy.supabase.co --resume-from $checkpoint --mode bootstrap --batch-seconds 12600 --store-seconds 180 --commit
+    # bootstrap 후 같은 원본 133 checkpoint의 35개 매장으로 일일 증분 실행:
+    python -B scraper/local_review_append_batch.py --target-url https://fourqytbdjxlpwzgvphy.supabase.co --resume-from $checkpoint --mode recent --batch-seconds 12600 --store-seconds 180 --commit
+
+기존 로컬 backend 설정과 SV_REVIEW_PILOT_EXCLUSIVE=1이 필요하다.
+키는 명령행에 넣지 않는다. 스케줄러는 여전히 recent 전용이고 비활성 상태다.
+bootstrap을 자동 예약하거나 daily에서 암묵적으로 시작하지 않는다.
+
+동작:
+- 기존 receipt preflight/recovery를 먼저 수행한다.
+- local frontier 또는 DB baseline이 있으면 BOOTSTRAP_ALREADY_ESTABLISHED로
+  반환하며 브라우저 재수집이나 frontier 덮어쓰기를 하지 않는다.
+- 기존 Newest UI/행동 검증을 반드시 통과해야 하며 backfill fallback은 금지한다.
+- 기존 MIN_OVERLAP=30을 재사용한다. DOM에 35개 이상이 로드됐어도 첫 30개 ID만
+  본문 감사·저장 대상으로 삼고 FRONTIER_BOOTSTRAP_HEAD_REACHED에서 멈춘다.
+  최종 flush에서도 같은 순서를 재확인한다.
+- 검증된 Newest, 안정적인 30개 ID, 정상 bootstrap 종료, pending request 없음이
+  모두 충족될 때만 기존 SQLite daily_frontiers에 local observation frontier를 저장한다.
+- 성공 상태는 FRONTIER_BOOTSTRAPPED다. historical_coverage_unknown=true,
+  coverage_incomplete=true, full_coverage_verified=false로 과거 범위 미확인을 유지한다.
+  기존 backlog는 삭제하지 않는다.
+- bootstrap에서는 DB committed baseline의 finish RPC를 호출하지 않는다.
+  과거 전체 수집 완료와 별개인 local observation frontier이며 기존 insert-only RPC와
+  source identity는 그대로다.
+- 정렬 미확인, 29개 이하, 시간 초과, ID 순서 변경, 미확정 POST에서는 frontier를
+  만들지 않는다. 30개 미만 매장의 head를 임의로 줄이지 않고 증거 부족으로 보류한다.
+- bootstrap --resume-from은 성공한 bootstrap 매장을 제외한다. 후속 daily는 위의
+  원본 133 checkpoint 또는 명시적 일일 대상을 사용한다. bootstrap 결과 report를
+  resume하면 해당 bootstrap에서 아직 끝나지 않은 매장만 선택된다.
+- 원본 133의 35개 매장 선택, 완료 22개/보류 3개 제외, 세션 회전, 실행 예산,
+  checkpoint lineage와 receipt 안전 조건은 유지한다. BASELINE_REQUIRED의 reason은
+  DAILY_FRONTIER_BOOTSTRAP_REQUIRED이며 historical 완료를 요구하는 뜻이 아니다.
+
+격리 테스트는 실제 run_store -> stream -> SourceWriter -> PostgreSQL/PostgREST를 사용한다.
+35개 DOM에서도 첫 30개만 감사하며 과거 backlog와 head 안의 미해결 1개를 남긴 채
+local frontier를 만든다. 새로운 SourceWriter 세션에서 신규 5개+이전 head를 처리해
+5개만 삽입하고 DAILY_COMPLETE가 되는지 확인한다. 과거 backlog와 미확인 범위는
+남고 DB baseline은 생성되지 않아야 한다.
+정렬 미확인·29개 표본·시간 초과·POST 응답 유실·idempotent retry·기존 head 재수집
+차단도 검증한다. 브라우저 UI는 mock이며 실제 라이브 bootstrap 실행 증거는 아니다.

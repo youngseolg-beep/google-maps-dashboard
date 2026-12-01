@@ -91,12 +91,16 @@ class SourceWriter:
         self.backfill_active = False
         self.deferred_seen = set()
 
-    def collect_window(self, page, reviews, store_key, *, recent):
+    def collect_window(self, page, reviews, store_key, *, recent, head_limit=None):
         probe.check_collection_deadline(self.deadline)
         ids = page.locator('.jftiEf').evaluate_all(
             "cards => cards.map(c => c.getAttribute('data-review-id'))")
         if any(not isinstance(identity,str) or not identity for identity in ids) or len(set(ids)) != len(ids):
             raise ValueError('STREAM_DUPLICATE_DOM_IDS')
+        if head_limit is not None:
+            if head_limit!=MIN_OVERLAP or not recent:
+                raise ValueError('BOOTSTRAP_HEAD_SCOPE_INVALID')
+            ids=ids[:head_limit]
         if recent and self.previous_order and not probe.ordered_extension(self.previous_order, ids):
             raise ValueError('STREAM_ORDER_CHANGED')
         self.previous_order = ids

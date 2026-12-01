@@ -342,6 +342,22 @@ try {
             self.assertEqual(json.loads(path.read_text()),report)
 
 
+
+    def test_bootstrap_resume_keeps_original_scope_and_skips_bootstrapped_stores(self):
+        tasks,report=self.resume_fixture()
+        expected,_=batch.select_resume_tasks(tasks,report,'backfill','fixture')
+        selected,reconcile=batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
+        self.assertEqual(selected,expected)
+        self.assertEqual(reconcile,{tasks[2]['store_id']})
+        report['capture_mode']='bootstrap'
+        report['stores'][2].update(status='FRONTIER_BOOTSTRAPPED',database_writes=True)
+        selected,_=batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
+        self.assertEqual([t['store_id'] for t in selected],[tasks[1]['store_id']])
+        report['stores'][1]['status']='BOOTSTRAP_INCOMPLETE'
+        selected,_=batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
+        self.assertEqual([t['store_id'] for t in selected],[tasks[1]['store_id']])
+
+
     def sort_samples(self):
         before=['old'+str(i) for i in range(8)]
         before_dates=['2 years ago','a week ago']+['a month ago']*6
@@ -1109,6 +1125,139 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertFalse(result['observed_frontier_saved'])
         self.assertIsNone(writer.journal.frontier(self.store['id']))
         self.assertEqual(len(writer.journal.backlog(self.store['id'])),30)
+
+
+
+    def run_frontier_capture(self,records,proof,*,mode='bootstrap',verified=True,stop=None,verify_receipts=False):
+        (Path(self.tmp.name)/'SVReviewMaster').mkdir(exist_ok=True)
+        task=dict(key='frontier-fixture',store_id=self.store['id'],name=self.store['store_name'],
+                  country='Synthetic',pair='fixture',url='https://www.google.com/maps/place/fixture')
+        page=Mock()
+        page.locator.return_value.evaluate_all.return_value=[r['source_id'] for r in records]
+        selected=[]
+        def fields(*args,selected_ids,**kwargs):
+            return {},[r for r in records if r['source_id'] in selected_ids]
+        def audit(*args,selected_ids,evidence_sink,**kwargs):
+            selected.extend(selected_ids)
+            evidence_sink.update({h:v for h,v in proof.items() if any(hashlib.sha256(i.encode()).hexdigest()==h for i in selected_ids)})
+            return dict(context_lost=False,identity_mismatch=0)
+        def capture(*args,stream,**kwargs):
+            self.assertTrue(kwargs['stream_recent'])
+            self.assertFalse(kwargs['allow_stream_fallback'])
+            if not verified:
+                return dict(status='NEWEST_SORT_ACTION_OBSERVED_ONLY',expected_total_user_observed=1000)
+            state=stream(page,Mock(),recent_verified=True)
+            if mode=='bootstrap' and len(records)>=30:
+                self.assertEqual(state['observed'],30)
+                self.assertTrue(state['boundary_reached'])
+                self.assertEqual(state['boundary_kind'],'bootstrap')
+            elif mode=='recent':
+                self.assertTrue(state['boundary_reached'])
+            # Real probe flushes the same stable prefix again before returning.
+            stream(page,Mock(),recent_verified=True)
+            return dict(status='COLLECTION_TIME_BUDGET' if stop=='COLLECTION_TIME_BUDGET' else 'STREAM_CAPTURE_FINISHED',
+                        stop_reason=stop or ('FRONTIER_BOOTSTRAP_HEAD_REACHED' if len(records)>=30 and mode=='bootstrap'
+                                             else 'OBSERVED_FRONTIER_REACHED' if mode=='recent' else 'EXPECTED_TOTAL_REACHED'),
+                        newest_sort_status='NEWEST_SORT_BEHAVIOR_VERIFIED',expected_total_user_observed=len(records))
+        with patch.dict(os.environ,LOCALAPPDATA=self.tmp.name), \
+             patch.object(pilot.probe,'verified_db_store',return_value=self.store), \
+             patch.object(pilot.probe,'run_once',side_effect=capture) as browser, \
+             patch.object(pilot.probe,'audit_loaded_fields',side_effect=fields), \
+             patch.object(pilot.probe,'audit_body_sample',side_effect=audit):
+            result=batch.run_store(Mock(),None,task,True,None,mode=mode,daily_only=mode=='recent',
+                                   verify_receipts=verify_receipts)
+        return result,selected,browser.call_count
+
+    def frontier_journal(self):
+        from review_source_attempt_journal import AttemptJournal
+        return AttemptJournal(Path(self.tmp.name)/'SVReviewMaster/review-source-requests.sqlite3')
+
+    def test_explicit_bootstrap_then_daily_preserves_unknown_history_and_backlog(self):
+        (Path(self.tmp.name)/'SVReviewMaster').mkdir()
+        journal=self.frontier_journal()
+        journal.record_progress(self.store['id'],['f'*64],set(),{'f'*64:'legacy_identity_ambiguous'})
+        journal.close()
+        old=[card('head'+str(i),author='Head '+str(i)) for i in range(35)]
+        proof=evidence(old);proof.pop(hashlib.sha256(old[0]['source_id'].encode()).hexdigest())
+        result,audited,_=self.run_frontier_capture(old,proof)
+        self.assertEqual(result['status'],'FRONTIER_BOOTSTRAPPED')
+        self.assertEqual(len(set(audited)),30)
+        self.assertEqual(result['observed'],30)
+        self.assertEqual(result['historical_backlog'],2)
+        self.assertTrue(result['historical_coverage_unknown'])
+        self.assertTrue(result['coverage_incomplete'])
+        self.assertFalse(result['boundary_advanced'])
+        self.assertFalse(result['full_coverage_verified'])
+        before=self.saved()
+        self.assertEqual(len(before),29)
+        journal=self.frontier_journal();head=journal.frontier(self.store['id'])
+        self.assertEqual(len(head['head']),30);self.assertTrue(head['unknown_history']);journal.close()
+        # A separate SourceWriter process/session consumes the saved local head.
+        new=[card('next'+str(i),author='Next '+str(i)) for i in range(5)]
+        records=new+old[:30];proof=evidence(records)
+        proof.pop(hashlib.sha256(old[0]['source_id'].encode()).hexdigest())
+        result,_,_=self.run_frontier_capture(records,proof,mode='recent')
+        self.assertEqual(result['status'],'DAILY_COMPLETE')
+        self.assertEqual(result['daily_unresolved'],0)
+        self.assertEqual(result['confirmed_new'],5)
+        self.assertEqual(result['historical_backlog'],2)
+        self.assertTrue(result['historical_coverage_unknown'])
+        self.assertFalse(result['boundary_advanced'])
+        self.assertEqual(len(self.saved()),34)
+        self.assertTrue(all(row in self.saved() for row in before))
+        self.assertEqual(self.api('GET','review_source_baselines',query={'store_id':'eq.'+self.store['id']}),[])
+
+    def test_bootstrap_unverified_or_short_head_cannot_establish_frontier(self):
+        records=[card('short'+str(i),author='Short '+str(i)) for i in range(29)]
+        result,audited,_=self.run_frontier_capture(records,evidence(records),verified=False)
+        self.assertEqual(result['status'],'NEWEST_SORT_ACTION_OBSERVED_ONLY')
+        self.assertEqual(audited,[])
+        self.assertEqual(self.saved(),[])
+        journal=self.frontier_journal();self.assertIsNone(journal.frontier(self.store['id']));journal.close()
+        result,_,_=self.run_frontier_capture(records,evidence(records))
+        self.assertEqual(result['status'],'BOOTSTRAP_INCOMPLETE')
+        self.assertFalse(result['observed_frontier_saved'])
+        self.assertTrue(result['historical_coverage_unknown'])
+        self.assertTrue(result['coverage_incomplete'])
+        journal=self.frontier_journal();self.assertIsNone(journal.frontier(self.store['id']));journal.close()
+
+    def test_bootstrap_timeout_retry_is_idempotent_and_existing_head_skips_browser(self):
+        records=[card('bounded-head'+str(i),author='Bounded '+str(i)) for i in range(30)]
+        result,_,_=self.run_frontier_capture(records,evidence(records),stop='COLLECTION_TIME_BUDGET')
+        self.assertFalse(result['observed_frontier_saved'])
+        self.assertEqual(result['status'],'COLLECTION_TIME_BUDGET')
+        before=self.saved()
+        journal=self.frontier_journal();self.assertIsNone(journal.frontier(self.store['id']));journal.close()
+        result,_,_=self.run_frontier_capture(records,evidence(records))
+        self.assertEqual(result['status'],'FRONTIER_BOOTSTRAPPED')
+        self.assertEqual(self.saved(),before)
+        journal=self.frontier_journal();frontier=journal.frontier(self.store['id']);journal.close()
+        result,audited,calls=self.run_frontier_capture(records,evidence(records))
+        self.assertEqual(result['status'],'BOOTSTRAP_ALREADY_ESTABLISHED')
+        self.assertEqual(calls,0);self.assertEqual(audited,[])
+        journal=self.frontier_journal();self.assertEqual(journal.frontier(self.store['id']),frontier);journal.close()
+
+    def test_bootstrap_lost_post_blocks_frontier_until_receipt_reconciled(self):
+        records=[card('lost-head'+str(i),author='Lost '+str(i)) for i in range(30)]
+        api=self.api
+        def lost(method,table,**kwargs):
+            result=api(method,table,**kwargs)
+            if table=='rpc/append_review_sources':raise OSError('lost response')
+            return result
+        with patch.object(production,'supabase_request',side_effect=lost):
+            with self.assertRaises(OSError):self.run_frontier_capture(records,evidence(records))
+        before=self.saved()
+        journal=self.frontier_journal()
+        self.assertIsNone(journal.frontier(self.store['id']))
+        self.assertEqual(len(journal.pending_requests(self.store['id'])),1);journal.close()
+        def get_only(method,table,**kwargs):
+            self.assertEqual(method,'GET')
+            return api(method,table,**kwargs)
+        with patch.object(production,'supabase_request',side_effect=get_only):
+            result,_,_=self.run_frontier_capture(records,evidence(records),verify_receipts=True)
+        self.assertEqual(result['status'],'FRONTIER_BOOTSTRAPPED')
+        self.assertEqual(result['recovered_operations'],1)
+        self.assertEqual(self.saved(),before)
 
 
     def run_sorted_batch(self, status, historical=False):

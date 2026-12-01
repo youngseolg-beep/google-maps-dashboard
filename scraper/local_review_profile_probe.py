@@ -2409,7 +2409,8 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 state = stream(page, reviews, recent_verified=stream_recent and not fallback_backfill)
                 report['stream'] = state
                 if state['boundary_reached'] and not fallback_backfill:
-                    report['stop_reason'] = ('COMMITTED_BOUNDARY_REACHED' if state.get('boundary_kind','committed')=='committed'
+                    report['stop_reason'] = ('FRONTIER_BOOTSTRAP_HEAD_REACHED' if state.get('boundary_kind')=='bootstrap'
+                                             else 'COMMITTED_BOUNDARY_REACHED' if state.get('boundary_kind','committed')=='committed'
                                              else 'OBSERVED_FRONTIER_REACHED')
                     break
             if recent_limit is not None and len(seen) >= min(expected_total, recent_limit):
