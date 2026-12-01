@@ -207,7 +207,7 @@ SESSION_STORES=3
 SESSION_SECONDS=1800
 
 
-def select_resume_tasks(registry, previous, mode, backend):
+def select_resume_tasks(registry, previous, mode, backend, *, inactive_stores=()):
     """Only interrupted/failed/unattempted scope; completed bounded passes stay skipped."""
     if (not isinstance(previous,dict) or previous.get('mode')!='APPEND'
             or previous.get('capture_mode') not in {'recent','backfill','bootstrap'} or previous.get('state') not in {'STOPPED','RUNNING','FINISHED'}
@@ -217,6 +217,9 @@ def select_resume_tasks(registry, previous, mode, backend):
     if not isinstance(rows,list) or not 1<=len(rows)<=2000:
         raise ValueError('RESUME_CHECKPOINT_STORES_INVALID')
     current={t['store_id']:t for t in registry}
+    inactive={r['id']:r for r in inactive_stores if r.get('is_active') is False}
+    if len(inactive)!=len(inactive_stores) or set(inactive).intersection(current):
+        raise ValueError('RESUME_INACTIVE_REGISTRY_INVALID')
     seen=set();selected=[];reconcile=set()
     retry={'NOT_ATTEMPTED','INTERRUPTED','STORE_EXECUTION_ERROR','BROWSER_CONNECTION_LOST','PROBE_ERROR',
            'COLLECTION_TIME_BUDGET','ACCESS_RESTRICTED_STOPPED','BASELINE_REQUIRED','BOOTSTRAP_INCOMPLETE',
@@ -226,11 +229,20 @@ def select_resume_tasks(registry, previous, mode, backend):
     complete={'PARTIAL_APPEND_CONFIRMED','PARTIAL_NO_READY_ROWS','DAILY_COMPLETE','APPEND_CONFIRMED','NO_READY_ROWS','MAPPING_HELD','FRONTIER_BOOTSTRAPPED','BOOTSTRAP_ALREADY_ESTABLISHED','SMALL_FEED_DAILY_READY'}
     for row in rows:
         sid=row.get('store_id');task=current.get(sid)
-        if (sid in seen or task is None or row.get('store')!=task['name']
+        if sid in seen:raise ValueError('RESUME_STORE_MAPPING_CHANGED')
+        seen.add(sid)
+        if task is None:
+            retired=inactive.get(sid)
+            if (retired is None or row.get('store')!=retired.get('store_name') or row.get('country')!=retired.get('country')
+                    or row.get('place_pair')!=discovery.canonical_place(retired.get('google_maps_url'))):
+                raise ValueError('RESUME_STORE_MAPPING_CHANGED')
+            if row.get('status')!='MAPPING_HELD' or row.get('database_writes') is not False:
+                raise ValueError('RESUME_DEACTIVATED_STORE_REQUIRES_RECONCILIATION')
+            continue
+        if (row.get('store')!=task['name']
                 or row.get('country')!=task['country'] or
                 (row.get('place_pair') is not None and row['place_pair']!=task['pair'])):
             raise ValueError('RESUME_STORE_MAPPING_CHANGED')
-        seen.add(sid)
         status=row.get('status')
         if status not in retry|complete:raise ValueError('RESUME_STATUS_UNSUPPORTED')
         if status=='ACCESS_RESTRICTED_STOPPED':
@@ -240,13 +252,28 @@ def select_resume_tasks(registry, previous, mode, backend):
         small_bootstrap=(mode=='bootstrap' and status=='PARTIAL_NO_READY_ROWS'
                          and row.get('small_full_feed_verified') is True and row.get('daily_status')=='PARTIAL'
                          and type(row.get('daily_unresolved')) is int and row['daily_unresolved']>0)
-        if status in retry or small_bootstrap or row.get('database_writes')=='UNKNOWN':
+        resolved_mapping=(mode=='bootstrap' and status=='MAPPING_HELD' and task['hold_reason'] is None
+                          and row.get('reason')=='SHORT_LINK_REQUIRES_VERIFIED_CANONICAL_URL'
+                          and row.get('place_pair') is None and sid==probe.VERIFIED_AYUD_SOURCE['id']
+                          and task.get('url')==probe.VERIFIED_AYUD_SOURCE['canonical_url'])
+        if status in retry or small_bootstrap or resolved_mapping or row.get('database_writes')=='UNKNOWN':
             if task['hold_reason']:raise ValueError('RESUME_STORE_MAPPING_HELD')
             selected.append(task)
             if status!='NOT_ATTEMPTED' or row.get('database_writes')=='UNKNOWN':reconcile.add(sid)
     # Reconcile the interrupted store before proceeding to untouched stores.
     selected.sort(key=lambda task:task['store_id'] not in reconcile)
     return selected,reconcile
+
+
+def verify_deactivated_receipts(journal_path,store_ids):
+    """Read-only check; deactivation never makes a pending POST disappear."""
+    if not store_ids or not journal_path.is_file():return
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(journal_path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='source_requests' AND type='table'").fetchone():return
+        pending={row[0] for row in db.execute('SELECT DISTINCT store_id FROM source_requests WHERE result IS NULL')}
+        if pending.intersection(store_ids):raise ValueError('RESUME_DEACTIVATED_STORE_PENDING_RECEIPT')
 
 
 def safe_emit(prefix,value):
@@ -348,6 +375,7 @@ def main():
         return 2
     config = pilot.backend_config(args.target_url)
     rows = discovery.load_active_stores(config)
+    inactive_rows=discovery.load_registry_stores(config,active=False) if args.resume_from else []
     tasks = discovery.build_registered_plan(rows)
     # Keep the existing dashboard SV assignment; only aggregate logs are persisted.
     owners = {row["id"]: row.get("sv", "") for row in production.supabase_request("GET", "stores",
@@ -371,9 +399,12 @@ def main():
     if args.resume_from:
         raw=args.resume_from.read_bytes()
         previous=json.loads(raw.decode('utf-8-sig'))
-        tasks,reconcile=select_resume_tasks(registry,previous,args.mode,config[0])
+        tasks,reconcile=select_resume_tasks(registry,previous,args.mode,config[0],inactive_stores=inactive_rows)
+        deactivated=[r['store_id'] for r in previous['stores'] if r['store_id'] in {s['id'] for s in inactive_rows}]
+        verify_deactivated_receipts(Path(os.environ['LOCALAPPDATA'])/'SVReviewMaster/review-source-requests.sqlite3',set(deactivated))
         resume_meta=dict(path=str(args.resume_from.resolve()),sha256=hashlib.sha256(raw).hexdigest(),
-                         crawl_run_id=previous.get('crawl_run_id'),skipped=len(previous['stores'])-len(tasks))
+                         crawl_run_id=previous.get('crawl_run_id'),skipped=len(previous['stores'])-len(tasks),
+                         deactivated_store_ids=deactivated)
     if not tasks:
         if args.resume_from:
             safe_emit("LOCAL_BATCH_RESUME: ",dict(status="NOTHING_TO_RESUME"))

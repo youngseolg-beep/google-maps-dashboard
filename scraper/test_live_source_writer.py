@@ -345,6 +345,7 @@ try {
             with patch.object(sys,'argv',['batch','--target-url','https://fixture.supabase.co','--resume-from',str(path),'--mode','backfill','--plan-only']), \
                  patch.object(pilot,'backend_config',return_value=('fixture','fixture','')), \
                  patch.object(batch.discovery,'load_active_stores',return_value=[]), \
+                 patch.object(batch.discovery,'load_registry_stores',return_value=[]), \
                  patch.object(batch.discovery,'build_registered_plan',return_value=tasks), \
                  patch.object(production,'supabase_request',side_effect=read_only), \
                  patch.object(batch,'safe_emit') as output,patch.object(batch,'run_store') as run:
@@ -371,6 +372,75 @@ try {
         report['stores'][1]['status']='BOOTSTRAP_INCOMPLETE'
         selected,_=batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
         self.assertEqual([t['store_id'] for t in selected],[tasks[1]['store_id']])
+
+    def test_verified_ayud_resolution_is_bound_to_exact_active_registry_source(self):
+        v=pilot.probe.VERIFIED_AYUD_SOURCE
+        row=dict(id=v['id'],store_name=v['store_name'],country=v['country'],google_maps_url=v['source_url'],is_active=True)
+        original=deepcopy(row)
+        plan=batch.discovery.build_registered_plan([row])[0]
+        self.assertIsNone(plan['hold_reason']);self.assertEqual(plan['url'],v['canonical_url'])
+        self.assertEqual(plan['pair'],'0x5d969357e0a147af:0xd2812f2a7940c334')
+        self.assertNotEqual(plan['pair'],'0x5d969326f6301cef:0x90899d73cbacfe34')
+        key='verified-ayud-fixture'
+        pilot.probe.STORE_CONFIG[key]=dict(url=v['canonical_url'],registered_store=dict(id=row['id'],name=row['store_name'],country=row['country']))
+        try:
+            with patch.object(pilot.probe,'audit_db_get',return_value=([row],1)):
+                self.assertEqual(pilot.probe.verified_db_store(None,key),row)
+            for changed in (dict(row,id=str(uuid4())),dict(row,store_name='Other'),dict(row,country='Other'),
+                            dict(row,is_active=False),dict(row,google_maps_url='https://maps.app.goo.gl/TZkBdJpNoYyAXbVB8')):
+                self.assertIsNone(batch.discovery.canonical_place(pilot.probe.registered_maps_url(changed)))
+                with patch.object(pilot.probe,'audit_db_get',return_value=([changed],1)):
+                    with self.assertRaises(ValueError):pilot.probe.verified_db_store(None,key)
+        finally:pilot.probe.STORE_CONFIG.pop(key,None)
+        self.assertEqual(row,original)
+
+    def test_resume_excludes_only_verified_inactive_unattempted_mapping_holds(self):
+        tasks,report=self.resume_fixture();retired=tasks[3]
+        url='https://www.google.com/maps/place/fixture/data=!4m2!3m1!1s0x3:0x4'
+        report['stores'][3]['place_pair']='0x3:0x4'
+        inactive=[dict(id=retired['store_id'],store_name=retired['name'],country=retired['country'],google_maps_url=url,is_active=False)]
+        active=[t for t in tasks if t is not retired]
+        selected,_=batch.select_resume_tasks(active,report,'bootstrap','fixture',inactive_stores=inactive)
+        self.assertEqual({t['store_id'] for t in selected},{tasks[1]['store_id'],tasks[2]['store_id']})
+        with self.assertRaisesRegex(ValueError,'MAPPING_CHANGED'):
+            batch.select_resume_tasks(active,report,'bootstrap','fixture')
+        for changed in (dict(inactive[0],store_name='Other'),dict(inactive[0],google_maps_url=url.replace('0x3:0x4','0x5:0x6'))):
+            with self.assertRaisesRegex(ValueError,'MAPPING_CHANGED'):
+                batch.select_resume_tasks(active,report,'bootstrap','fixture',inactive_stores=[changed])
+        report['stores'][3]['database_writes']='UNKNOWN'
+        with self.assertRaisesRegex(ValueError,'RECONCILIATION'):
+            batch.select_resume_tasks(active,report,'bootstrap','fixture',inactive_stores=inactive)
+
+    def test_deactivated_receipt_check_is_read_only_and_never_hides_pending_writes(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'journal.sqlite3';sid=str(uuid4())
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE source_requests(store_id TEXT,result TEXT)')
+                db.execute('INSERT INTO source_requests VALUES (?,NULL)',(sid,))
+            db.close()
+            before=path.read_bytes()
+            with self.assertRaisesRegex(ValueError,'PENDING_RECEIPT'):
+                batch.verify_deactivated_receipts(path,{sid})
+            self.assertEqual(path.read_bytes(),before)
+            batch.verify_deactivated_receipts(path,{str(uuid4())})
+            self.assertEqual(path.read_bytes(),before)
+
+    def test_explicit_bootstrap_includes_newly_verified_ayud_without_rerunning_completed(self):
+        v=pilot.probe.VERIFIED_AYUD_SOURCE
+        task=batch.discovery.build_registered_plan([dict(id=v['id'],store_name=v['store_name'],country=v['country'],google_maps_url=v['source_url'],is_active=True)])[0]
+        previous=dict(mode='APPEND',capture_mode='recent',state='FINISHED',backend='fixture',stores=[dict(store_id=task['store_id'],store=task['name'],country=task['country'],place_pair=None,status='MAPPING_HELD',reason='SHORT_LINK_REQUIRES_VERIFIED_CANONICAL_URL',database_writes=False)])
+        self.assertEqual(batch.select_resume_tasks([task],previous,'bootstrap','fixture')[0],[task])
+        self.assertEqual(batch.select_resume_tasks([task],previous,'recent','fixture')[0],[])
+        previous['stores'][0]['reason']='UNAPPROVED_OTHER_MAPPING_CHANGE'
+        self.assertEqual(batch.select_resume_tasks([task],previous,'bootstrap','fixture')[0],[])
+
+    def test_inactive_registry_loader_is_verified_get_only(self):
+        row=dict(id=str(uuid4()),store_name='Inactive fixture',country='Synthetic',google_maps_url='https://example.invalid',is_active=False)
+        with patch.object(pilot.probe,'audit_db_get',return_value=([row],1)) as get:
+            self.assertEqual(batch.discovery.load_registry_stores(None,active=False),[row])
+            self.assertEqual(get.call_args.args[2]['is_active'],'eq.false')
+            with self.assertRaisesRegex(ValueError,'IDENTITY_CONFLICT'):batch.discovery.load_active_stores(None)
 
 
     def sort_samples(self):

@@ -751,3 +751,62 @@ Sihanoukville 16개와 Sila 2개의 실제 본문 acceptance 거절은 0개이�
 날짜 변화 보류, observation CAS, 새 ID 미해결 시 baseline 유지, POST 응답 유실 후
 receipt GET-only 복구, 125개 full-feed replay/기존 행 불변을 포함한다.
 프로덕션 SQL migration은 없으며 로컬 journal 추가 테이블만 다음 승인된 실행에 생성된다.
+
+## 활성 58개 registry 갱신 후 — Ayud 확정 및 8개 targeted acceptance 준비
+
+2026-12-01 production SELECT 확인: active 58, inactive 2, reviews 29,540.
+Bangkok Siam(c7443830-3972-4f58-adaf-2fae1c3617f9), Thailand(6e9182c4-c11f-491a-a31f-b479da744649)는
+사용자가 비활성화했다. 이 작업에서 registry나 리뷰를 수정하지 않았다.
+앞선 RUN137_MAPPING_CORRECTION_PROPOSAL.json의 Ayud/태국 보류 제안은 이 사용자 갱신으로
+대체되며, 과거 관측 기록으로만 남긴다.
+
+새 Ayud 입력 https://maps.app.goo.gl/pmgHzSEDmPdXWJvX9 는 실제 Chrome의 5초 간격 두 관측에서
+다음 listing으로 안정적으로 이동했다:
+
+- 이름: SAEMAEUL Korean BBQ-Ayud (새마을식당)
+- 주소: Жамьян Гүний Гудамж, SBD - 1 khoroo, Ulaanbaatar 14240, Mongolia
+- pair: 0x5d969357e0a147af:0xd2812f2a7940c334
+- entity: /g/11p1yv3tv3
+- canonical: https://www.google.com/maps/place/SAEMAEUL+Korean+BBQ-Ayud+(%EC%83%88%EB%A7%88%EC%9D%84%EC%8B%9D%EB%8B%B9)/@47.9161571,106.9202085,17z/data=!3m1!4b1!4m6!3m5!1s0x5d969357e0a147af:0xd2812f2a7940c334!8m2!3d47.9161571!4d106.9202085!16s%2Fg%2F11p1yv3tv3
+
+이는 Naadam pair 0x5d969326f6301cef:0x90899d73cbacfe34와 다르다.
+등록 UUID·이름·국가·active=true·정확한 새 단축 URL이 모두 일치할 때만 위 canonical을
+사용한다. 무작위 단축 URL을 허용하거나 이전 Naadam redirect를 재사용하지 않는다.
+DB source 검증도 같은 guard를 사용하고, 실제 Google 이동 후 place 검사는 그대로다.
+프로덕션 google_maps_url 값은 단축 URL 그대로이며 이 코드는 DB를 갱신하지 않는다.
+
+과거 60개 checkpoint를 현재 58개와 비교할 때 사라진 UUID를 임의 무시하지 않는다.
+현재 SELECT로 is_active=false임을 확인하고 이름·국가·pair가 같으며, 과거 MAPPING_HELD +
+database_writes=false였던 두 매장만 제외한다. UNKNOWN, 다른 상태/매핑, 누락된 active UUID는
+차단한다. 제외된 매장의 local pending POST도 읽기 전용으로 검사하고 있으면 중단한다.
+새 Ayud만 명시적 bootstrap에서 과거 short-link mapping hold를 해제된 대상으로 선택한다.
+
+실제 run 137 checkpoint + production registry SELECT snapshot을 사용한 CLI plan-only 검증:
+bootstrap 8개, 후속 exact-name recent 8개, 성공 50개 제외, 비활성 2개 제외, mapping hold 0.
+활성 매장 pair도 58개 모두 고유하다. 자격증명 로딩·브라우저 수집·receipt 복구·원격 쓰기를
+차단한 계획 검증이며, 실제 8개 수집 성공을 주장하지 않는다. 원본 checkpoint는 그대로다.
+
+준비 명령(수집하지 않고 계획만 확인):
+
+    $checkpoint137 = Join-Path $env:LOCALAPPDATA 'SVReviewMaster/reports/append-20261201T022620Z-027eee6a.json'
+    $base = @('-B','scraper/local_review_append_batch.py','--target-url','https://fourqytbdjxlpwzgvphy.supabase.co')
+    python @base --resume-from $checkpoint137 --mode bootstrap --plan-only
+
+bootstrap 승인 실행과 receipt 확인 뒤 사용할 같은 8개 daily 계획:
+
+    $names = @("Paik's Noodle Caulfield Village","Paik's Noodle Melbourne CBD","Paik's Noodle Sihanoukville",'Saemaeul Ayud','Saemaeul Sila','Bornga Dunnan Store',"Paik's Noodle Taipei",'Saemaeul The Mall Lifestore Bangkae')
+    $scope = @(); foreach ($name in $names) { $scope += @('--store-name',$name) }
+    python @base --mode recent @scope --plan-only
+
+기존 보호된 backend 환경/DPAPI 절차를 사용하며 키를 명령행·문서·파일에 노출하지 않는다.
+실제 실행은 위 --plan-only 대신 --commit을 사용하고 기존 exclusive-window 조건을 충족해야 한다.
+이번 요청에서는 실행하지 않았다. 성공 50개를 포함하는 full 58-store crawl도 실행하지 않는다.
+예산·세션 회전·미확정 receipt 복구·신규 ID 미해결 차단·historical backlog 분리는 그대로다.
+8개 acceptance 합격 후의 all-active 58개 최종 확인과 scheduler/legacy cutover는 별도 단계다.
+
+검증: Python 179개 중 132 통과·47 fixture 전용 건너뜀, 격리 writer/PostgreSQL/PostgREST
+90개 중 86 통과·4 환경별 건너뜀, dashboard 9개 통과. 오프라인 QA, Python 45파일 문법,
+git diff --check 통과. 새 단축 URL guard, 다른 UUID/이름/국가/이전 URL 거절, inactive 상태·
+매핑 검증, 미확정 inactive receipt 차단과 파일 불변, 실제 CLI plan-only의 무수집/무쓰기,
+기존 writer/receipt/recovery를 포함한다. 로컬 frontier 49개, Ayud frontier 0, pending 0,
+journal quick_check=ok를 확인했다. production Ayud committed baseline도 0이다.

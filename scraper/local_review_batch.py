@@ -48,13 +48,14 @@ def canonical_place(url):
         return None
 
 
-def load_active_stores(config):
-    """All caller-visible active stores; fail closed on pagination drift."""
+def load_registry_stores(config, *, active):
+    """Caller-visible registry state; fail closed on pagination or activity drift."""
+    if type(active) is not bool:raise ValueError('REGISTRY_ACTIVITY_INVALID')
     rows, seen, expected = [], set(), None
     while True:
         batch, total = probe.audit_db_get(config, "stores", {
             "select": "id,store_name,country,google_maps_url,is_active",
-            "is_active": "eq.true", "order": "id.asc",
+            "is_active": "eq.true" if active else "eq.false", "order": "id.asc",
             "limit": "200", "offset": str(len(rows)),
         })
         if expected is None:
@@ -63,7 +64,7 @@ def load_active_stores(config):
             raise ValueError("ACTIVE_STORE_COUNT_CHANGED_OR_LIMIT")
         for row in batch:
             key = str(UUID(str(row.get("id"))))
-            if key in seen or row.get("is_active") is not True:
+            if key in seen or row.get("is_active") is not active:
                 raise ValueError("ACTIVE_STORE_IDENTITY_CONFLICT")
             seen.add(key)
             rows.append(row)
@@ -73,9 +74,13 @@ def load_active_stores(config):
             raise ValueError("ACTIVE_STORE_LIST_INCOMPLETE")
 
 
+def load_active_stores(config):
+    return load_registry_stores(config,active=True)
+
+
 def build_registered_plan(rows):
     """Hold short links and duplicate canonical place mappings for review."""
-    pairs = [canonical_place(row.get("google_maps_url")) for row in rows]
+    pairs = [canonical_place(probe.registered_maps_url(row)) for row in rows]
     frequencies = Counter(pair for pair in pairs if pair)
     names = Counter(str(row.get("store_name") or "").strip().casefold() for row in rows)
     tasks = []
@@ -102,7 +107,7 @@ def build_registered_plan(rows):
             reason = "LEGACY_STORE_NAME_COLLISION"
         key = "registered_" + (hashlib.sha256(store_id.encode()).hexdigest()[:24] if store_id else "invalid_" + str(i))
         tasks.append(dict(key=key, name=name or "Unnamed store",
-                          country=country, url=row.get("google_maps_url"),
+                          country=country, url=probe.registered_maps_url(row),
                           pair=pair, store_id=store_id, hold_reason=reason))
     return tasks
 

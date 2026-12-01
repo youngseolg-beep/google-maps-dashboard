@@ -30,6 +30,24 @@ STORE_CONFIG = {
                "url": "https://www.google.com/maps/place/%E6%9C%AC%E5%AE%B6BORNGA%E9%9F%93%E5%BC%8F%E7%87%92%E8%82%89+%E6%95%A6%E5%8D%97%E5%BA%97/@25.044463,121.5499789,17z/data=!3m1!5s0x3442abdb36c3dd57:0x31070c64b44f2f5c!4m8!3m7!1s0x3442ab0779763169:0x584a72379db46e23!8m2!3d25.044463!4d121.5499789!9m1!1b1!16s%2Fg%2F11s9g6zd8p?entry=ttu&g_ep=EgoyMDI2MDUxMS4wIKXMDSoASAFQAw%3D%3D",
                "tokens": ("0x584a72379db46e23", "/g/11s9g6zd8p")},
 }
+VERIFIED_AYUD_SOURCE = {
+    'id':'bea1abb9-018a-44be-831f-3c89ea76060d', 'store_name':'Saemaeul Ayud', 'country':'Mongolia',
+    'source_url':'https://maps.app.goo.gl/pmgHzSEDmPdXWJvX9',
+    'canonical_url':'https://www.google.com/maps/place/SAEMAEUL+Korean+BBQ-Ayud+(%EC%83%88%EB%A7%88%EC%9D%84%EC%8B%9D%EB%8B%B9)/@47.9161571,106.9202085,17z/data=!3m1!4b1!4m6!3m5!1s0x5d969357e0a147af:0xd2812f2a7940c334!8m2!3d47.9161571!4d106.9202085!16s%2Fg%2F11p1yv3tv3',
+}
+
+
+def registered_maps_url(row):
+    """Exact approved registry source, resolved in live Chrome on 2026-12-01.
+
+    Do not resolve arbitrary short links or mutate the production registry.
+    Source URL, UUID, name and country must all still match the verified input.
+    """
+    v=VERIFIED_AYUD_SOURCE
+    if (all(row.get(k)==v[k] for k in ('id','store_name','country'))
+            and row.get('google_maps_url')==v['source_url'] and row.get('is_active') is True):
+        return v['canonical_url']
+    return row.get('google_maps_url')
 REVIEW_TAB = re.compile(r"^(reviews|리뷰)(?:\s*\(?[\d,]+\)?)?$", re.I)
 OVERVIEW_TAB = re.compile(r"^(overview|개요)$", re.I)
 MAPS_HOME = "https://www.google.com/maps"
@@ -1596,7 +1614,7 @@ def verified_db_store(config, store_key):
             or row.get("is_active") is not True
             or not isinstance(row.get("google_maps_url"), str)
             or not exact_place_pair(STORE_CONFIG[store_key]["url"])
-            or exact_place_pair(row["google_maps_url"]) != exact_place_pair(STORE_CONFIG[store_key]["url"])):
+            or exact_place_pair(registered_maps_url(row)) != exact_place_pair(STORE_CONFIG[store_key]["url"])):
         raise ValueError("AUDIT_STORE_IDENTITY_MISMATCH")
     return row
 
