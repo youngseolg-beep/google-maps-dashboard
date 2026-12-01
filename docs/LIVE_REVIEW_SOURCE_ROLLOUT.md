@@ -581,3 +581,65 @@ local frontier를 만든다. 새로운 SourceWriter 세션에서 신규 5개+이
 남고 DB baseline은 생성되지 않아야 한다.
 정렬 미확인·29개 표본·시간 초과·POST 응답 유실·idempotent retry·기존 head 재수집
 차단도 검증한다. 브라우저 UI는 mock이며 실제 라이브 bootstrap 실행 증거는 아니다.
+
+## Run 135 이후 소규모 daily와 실패 매장 재개
+
+Run 135 로컬 보고서: 기존 frontier 19 + 신규 frontier 26 = 45, 정렬 미확인 12,
+mapping-held 3. 이 보고서의 실패 상태는 모두 NEWEST_SORT_ACTION_OBSERVED_ONLY다.
+실패한 정렬 상태만 명시적으로 재개 대상으로 허용하고, 성공한 45개와 mapping-held는
+bootstrap 재개에서 제외한다. ACCESS_RESTRICTED_STOPPED는 자동 재개하지 않는다.
+
+- 30개 표본에서 날짜가 구분되지 않으면 정상 UI 스크롤로 최대 90개까지만 확인한다.
+  기존 30개 frontier 크기, 안정적인 ID 순서, 정렬 전후 구분되는 변화, 날짜 역전 없음,
+  최소 3개 날짜 구간이라는 조건은 유지한다. 동률 안의 정확한 게시 순서를 주장하지 않는다.
+- 정렬 직후 일시적인 빈 카드에는 제한된 대기만 적용한다. 중복 ID, 순서 변경, 알 수 없는
+  날짜, 접근 제한은 성공 근거가 아니다. 안정적인 대조 피드 확인도 한 번만 추가 대기한다.
+- UI 총수가 1~29인 매장은 매일 전체 visible feed를 확인한다. 재확인한 UI 총수,
+  누적 ID 수, DOM 전체의 고유 ID 수가 정확히 같고, 두 번의 ID 읽기가 동일하며,
+  동일 매장/Reviews 문맥과 본문 감사 이후에도 ID/총수가 유지되어야만 처리한다.
+  이 경로는 Newest 미확인을 성공으로 바꾸지 않으며 짧은 frontier나 DB baseline을
+  생성하지 않는다. small_full_feed_verified와 effective_mode=small_full_feed로 구분한다.
+  미해결 저장 후보나 불확실한 요청이 있으면 daily 완료를 선언하지 않는다.
+- 전체 visible feed 확인은 과거 전체 범위나 삭제된 리뷰까지 보장하지 않는다.
+  historical_coverage_unknown과 기존 backlog는 보존한다. 30개 이상이 된 매장은
+  전체 소규모 피드 경로에서 제외되어 명시적 bootstrap이 다시 필요하다.
+
+향후 별도 승인된 프로덕션 재개 전 준비 명령:
+
+    $checkpoint135 = Join-Path $env:LOCALAPPDATA 'SVReviewMaster/reports/append-20261201T010304Z-dde5476a.json'
+    python -B scraper/local_review_append_batch.py --target-url https://fourqytbdjxlpwzgvphy.supabase.co --resume-from $checkpoint135 --mode bootstrap --plan-only
+
+계획에는 실패 12개만 있어야 한다. 완료 45개를 bootstrap 재실행하지 않는다.
+최종 일일 acceptance 대상은 mapping-held인 Saemaeul Ayud / Saemaeul Bangkok Siam /
+Saemaeul Thailand를 제외한 57개이며, 아래는 계획 확인만 수행한다:
+
+    python -B scraper/local_review_append_batch.py --target-url https://fourqytbdjxlpwzgvphy.supabase.co --mode recent --skip-store 'Saemaeul Ayud' --skip-store 'Saemaeul Bangkok Siam' --skip-store 'Saemaeul Thailand' --plan-only
+
+실제 --commit 실행은 별도 승인 후에만 한다. acceptance에서는 frontier 도달과
+small_full_feed_verified를 구별하고, 정렬 실패/미해결 prefix/불확실한 receipt를 별도로
+보고한다. 기존 DB 행 보존, source ID 중복 삽입 없음, NEW first_seen_run_id 유지,
+frontier 진전의 검증 증거와 backlog 보존을 확인한다. 3.5시간 배치/매장별 제한,
+3매장·30분 세션 회전, receipt 복구와 SQLite journal은 그대로 사용한다.
+스케줄러는 계속 비활성이며 이 문서는 실행 또는 활성화 승인이 아니다.
+
+실제 로컬 읽기 전용 검증과 합성 저장 테스트는 별개다. 실패한 12개만 검증했고,
+프로덕션 writer/RPC는 호출하지 않았다. 날짜 표본 확장으로 Bornga Melbourne은
+60개(명확한 역전 0), Paik's Noodle Glen Waverley는 50개(0), Paik's Noodle Sila는
+40개(0)의 구분되는 날짜/안정적 ID 증거를 확보하여 30-ID bootstrap 지점까지 도달했다.
+Charn At The Avenue도 대조 표본 안정화 후 Newest 행동 검증과 30-ID 지점을 통과했다.
+이는 local frontier를 실제로 저장했다는 뜻이 아니다. 소규모 전체 피드는 Sihanoukville
+16/16, UG Emart (2nd) 4/4, Saemaeul Sila 2/2가 확인됐다. 이 셋의 Newest는 여전히
+명시적으로 미확인이며 순서 증거 대신 전체 visible 집합 확인 경로를 사용했다.
+
+아직 차단된 매장의 부족한 증거: Caulfield Village /
+The Mall Lifestore Bangkae는 구분되는 정렬 대조 증거, Melbourne CBD는 제한 시간 내
+구분되는 날짜 구간, Dunnan Store / Taipei는 정렬 후 유효한 카드 ID 표본이다.
+Google 내부 원인이나 모든 리뷰의 절대 게시 순서는 확인하지 못했다.
+이 매장들을 성공으로 바꾸거나 더 깊은 historical 수집으로 전환하지 않는다.
+따라서 57개 전체 일일 acceptance는 아직 미완료이며, 추가 프로덕션 실행은 하지 않았다.
+
+격리 PostgreSQL/PostgREST 77개 테스트 중 73 통과·4 환경별 건너뜀, Windows Python
+166개 중 122 통과·44 DB fixture 전용 건너뜀, dashboard 9개 통과, 오프라인 QA와
+45 Python 파일 문법 및 git diff --check 통과. 합성 실제 writer에서 소규모 bootstrap 후
+daily 신규 1개 삽입, 재실행 0개 삽입·0회 원격 쓰기, 기존 행 보존·짧은 frontier 없음,
+미해결 후보의 daily 완료 차단을 확인했다. 기존 응답 유실·receipt 복구 테스트도 유지했다.

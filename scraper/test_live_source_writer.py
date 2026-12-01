@@ -391,6 +391,37 @@ try {
         for changed in (list(reversed(ids)),[ids[0]]*30,None):
             self.assertFalse(pilot.probe.behavioral_newest_evidence(before,dates,[samples[-1],(changed,labels)])['verified'])
 
+    def test_tied_head_requires_bounded_discriminating_tail_not_fabricated_tie_order(self):
+        before,dates,_=self.sort_samples()
+        ids=['tied'+str(i) for i in range(60)]
+        tied=['a day ago']*30
+        labels=tied+['a month ago']*15+['2 years ago']*15
+        self.assertFalse(pilot.probe.behavioral_newest_evidence(before,dates,[(ids[:30],tied)]*2)['verified'])
+        self.assertTrue(pilot.probe.behavioral_newest_evidence(before,dates,[(ids,labels)]*2)['verified'])
+        for bad in ([None]+labels[1:],['2 years ago']+labels[1:]):
+            self.assertFalse(pilot.probe.behavioral_newest_evidence(before,dates,[(ids,bad)]*2)['verified'])
+        # A shared first review is allowed only with a discriminating changed order.
+        self.assertTrue(pilot.probe.behavioral_newest_evidence([ids[0]]+before, ['2 years ago']+dates,[(ids,labels)]*2)['verified'])
+
+    def test_small_feed_requires_exact_stable_complete_ids_and_rechecked_total(self):
+        ids=[f'{i:064x}' for i in range(4)]
+        self.assertTrue(pilot.probe.small_feed_verified(ids,ids,4,4))
+        for a,b,n,total in [(ids,ids,5,5),(ids,ids,4,5),(ids,ids[::-1],4,4),
+                            ([ids[0]]*4,[ids[0]]*4,4,4),(ids,ids,30,30),([],[],0,0),
+                            (['bad'],['bad'],1,1)]:
+            self.assertFalse(pilot.probe.small_feed_verified(a,b,n,total))
+
+    def test_sort_failure_resume_is_allowlisted_and_preserves_completed_scope(self):
+        tasks,report=self.resume_fixture()
+        report['capture_mode']='bootstrap'
+        report['stores'][1]['status']='NEWEST_SORT_ACTION_OBSERVED_ONLY'
+        report['stores'][2].update(status='FRONTIER_BOOTSTRAPPED',database_writes=True)
+        selected,_=batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
+        self.assertEqual([t['store_id'] for t in selected],[tasks[1]['store_id']])
+        report['stores'][1]['status']='ACCESS_RESTRICTED_STOPPED'
+        with self.assertRaisesRegex(ValueError,'MANUAL_REVIEW'):
+            batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
+
     def test_behavioral_browser_probe_is_bounded_and_context_guarded(self):
         before,dates,samples=self.sort_samples()
         page=Mock()
@@ -405,6 +436,29 @@ try {
         with patch.object(pilot.probe,'blocked',return_value=True):
             self.assertEqual(pilot.probe.verify_behavioral_newest(page,'thailand',Mock(),before,dates,[]),
                              'ACCESS_RESTRICTED_STOPPED')
+
+    def test_transient_empty_sort_result_waits_without_accepting_or_scrolling_stale_pane(self):
+        before,dates,samples=self.sort_samples();page=Mock()
+        with patch.object(pilot.probe,'blocked',return_value=False), \
+             patch.object(pilot.probe,'same_place',return_value=True), \
+             patch.object(pilot.probe,'selected',return_value=True), \
+             patch.object(pilot.probe,'ordered_date_sample',side_effect=[(None,[]),samples[-1],samples[-1]]):
+            result=pilot.probe.verify_behavioral_newest(page,'fixture',Mock(),before,dates,[])
+        self.assertEqual(result,'NEWEST_SORT_BEHAVIOR_VERIFIED')
+        page.mouse.wheel.assert_not_called()
+        self.assertEqual([c.args[0] for c in page.wait_for_timeout.call_args_list],[1200,1800])
+
+    def test_permanently_empty_sort_feed_is_bounded_and_never_verified(self):
+        before,dates,_=self.sort_samples();page=Mock();proof=[]
+        with patch.object(pilot.probe,'blocked',return_value=False), \
+             patch.object(pilot.probe,'same_place',return_value=True), \
+             patch.object(pilot.probe,'selected',return_value=True), \
+             patch.object(pilot.probe,'ordered_date_sample',return_value=(None,[])):
+            result=pilot.probe.verify_behavioral_newest(page,'fixture',Mock(),before,dates,proof)
+        self.assertEqual(result,'NEWEST_SORT_ACTION_OBSERVED_ONLY')
+        self.assertEqual(page.wait_for_timeout.call_count,pilot.probe.NEWEST_BEHAVIOR_ROUNDS)
+        page.mouse.wheel.assert_not_called()
+        self.assertTrue(all(p['reason']=='CARD_IDS_NOT_AVAILABLE' for p in proof))
 
     def test_actionable_rejection_is_one_primary_category(self):
         raw=card('rejected')
@@ -1103,14 +1157,16 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(writer.journal.pending_requests(self.store['id']),[])
         self.assertIsNone(writer.journal.frontier(self.store['id']))
 
-    def test_daily_without_baseline_defers_to_explicit_backfill_without_browser(self):
+    def test_daily_without_baseline_checks_small_feed_eligibility_before_refusing_large_store(self):
         task=dict(key='daily-baseline',store_id=self.store['id'],name=self.store['store_name'],country='Synthetic',
                   pair='fixture',url='https://www.google.com/maps/place/fixture')
         (Path(self.tmp.name)/'SVReviewMaster').mkdir()
-        with patch.dict(os.environ,LOCALAPPDATA=self.tmp.name),patch.object(pilot.probe,'verified_db_store',return_value=self.store),patch.object(pilot.probe,'run_once') as capture:
+        with patch.dict(os.environ,LOCALAPPDATA=self.tmp.name),patch.object(pilot.probe,'verified_db_store',return_value=self.store),patch.object(pilot.probe,'run_once',return_value={'status':'BASELINE_REQUIRED'}) as capture:
             result=batch.run_store(Mock(),None,task,True,1,mode='recent',daily_only=True)
-        capture.assert_not_called()
+        capture.assert_called_once()
+        self.assertTrue(capture.call_args.kwargs['daily_without_frontier'])
         self.assertEqual(result['status'],'BASELINE_REQUIRED')
+        self.assertEqual(result['daily_status'],'NOT_CHECKED')
         self.assertEqual(self.saved(),[])
         row=batch.status_for_run(task,result)
         self.assertEqual(row['collection_status'],'NOT_CHECKED')
@@ -1128,7 +1184,7 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
 
 
 
-    def run_frontier_capture(self,records,proof,*,mode='bootstrap',verified=True,stop=None,verify_receipts=False):
+    def run_frontier_capture(self,records,proof,*,mode='bootstrap',verified=True,stop=None,verify_receipts=False,small=False):
         (Path(self.tmp.name)/'SVReviewMaster').mkdir(exist_ok=True)
         task=dict(key='frontier-fixture',store_id=self.store['id'],name=self.store['store_name'],
                   country='Synthetic',pair='fixture',url='https://www.google.com/maps/place/fixture')
@@ -1146,6 +1202,11 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
             self.assertFalse(kwargs['allow_stream_fallback'])
             if not verified:
                 return dict(status='NEWEST_SORT_ACTION_OBSERVED_ONLY',expected_total_user_observed=1000)
+            if small:
+                stream(page,Mock(),recent_verified=False,full_feed_verified=True)
+                return dict(status='STREAM_CAPTURE_FINISHED',stop_reason='SMALL_FULL_FEED_VERIFIED',
+                            full_feed_daily_verified=True,newest_sort_status='NEWEST_SORT_ACTION_OBSERVED_ONLY',
+                            expected_total_user_observed=len(records))
             state=stream(page,Mock(),recent_verified=True)
             if mode=='bootstrap' and len(records)>=30:
                 self.assertEqual(state['observed'],30)
@@ -1171,6 +1232,37 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
     def frontier_journal(self):
         from review_source_attempt_journal import AttemptJournal
         return AttemptJournal(Path(self.tmp.name)/'SVReviewMaster/review-source-requests.sqlite3')
+
+    def test_small_full_feed_then_daily_is_idempotent_without_short_or_unverified_frontier(self):
+        records=[card('small'+str(i),author='Small '+str(i)) for i in range(4)]
+        result,_,_=self.run_frontier_capture(records,evidence(records),small=True)
+        self.assertEqual(result['status'],'SMALL_FEED_DAILY_READY')
+        self.assertEqual(result['confirmed_new'],4)
+        self.assertFalse(result['full_coverage_verified'])
+        self.assertTrue(result['historical_coverage_unknown'])
+        journal=self.frontier_journal();self.assertIsNone(journal.frontier(self.store['id']));journal.close()
+        before=self.saved()
+        records.append(card('small-next',author='Small new'))
+        result,_,_=self.run_frontier_capture(records,evidence(records),mode='recent',small=True)
+        self.assertEqual(result['status'],'DAILY_COMPLETE')
+        self.assertEqual(result['confirmed_new'],1)
+        self.assertFalse(result['observed_frontier_saved'])
+        self.assertFalse(result['boundary_advanced'])
+        self.assertTrue(all(r in self.saved() for r in before))
+        result,_,_=self.run_frontier_capture(records,evidence(records),mode='recent',small=True)
+        self.assertEqual(result['confirmed_new'],0)
+        self.assertFalse(result['database_writes'])
+        self.assertEqual(len(self.saved()),5)
+        journal=self.frontier_journal();self.assertIsNone(journal.frontier(self.store['id']));journal.close()
+
+    def test_small_full_feed_held_reviews_do_not_claim_daily_completion(self):
+        records=[card('held-small'+str(i),author='Held Small '+str(i)) for i in range(4)]
+        proof=evidence(records);proof.pop(hashlib.sha256(records[0]['source_id'].encode()).hexdigest())
+        result,_,_=self.run_frontier_capture(records,proof,mode='recent',small=True)
+        self.assertNotEqual(result['daily_status'],'COMPLETED')
+        self.assertEqual(result['daily_unresolved'],1)
+        self.assertFalse(result['observed_frontier_saved'])
+        self.assertEqual(result['historical_backlog'],1)
 
     def test_explicit_bootstrap_then_daily_preserves_unknown_history_and_backlog(self):
         (Path(self.tmp.name)/'SVReviewMaster').mkdir()

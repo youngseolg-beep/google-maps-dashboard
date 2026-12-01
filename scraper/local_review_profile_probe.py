@@ -527,6 +527,7 @@ def ordered_date_sample(page, limit=None):
 NEWEST_BEHAVIOR_HEAD = 30
 NEWEST_BEHAVIOR_ROUNDS = 12
 NEWEST_BEHAVIOR_SECONDS = 45
+NEWEST_BEHAVIOR_MAX_SAMPLE = 90  # Bounded tie look-through; frontier stays 30 IDs.
 
 
 def newest_sort_verified(status):
@@ -540,10 +541,11 @@ def behavioral_newest_evidence(before_ids, before_labels, samples, *, contrast=F
                 before=before, sample_count=len(samples), full_coverage_verified=False)
     if (not before_ids or len(before_ids)!=len(before_labels) or len(set(before_ids))!=len(before_ids)
             or (not before["clear_inversions"] and not contrast) or len(samples)<2):
+        result['reason']='CONTROL_NOT_DISCRIMINATING' if not before['clear_inversions'] and not contrast else 'WAITING_FOR_STABLE_SAMPLE'
         return result
     previous=None
     for ids,labels in samples:
-        if (not isinstance(ids,list) or not ids or len(set(ids))!=len(ids)
+        if (not isinstance(ids,list) or not ids or len(ids)>NEWEST_BEHAVIOR_MAX_SAMPLE or len(set(ids))!=len(ids)
                 or len(ids)!=len(labels) or (previous and not ordered_extension(previous,ids))):
             result["reason"]="ID_ORDER_UNSTABLE"
             return result
@@ -553,11 +555,14 @@ def behavioral_newest_evidence(before_ids, before_labels, samples, *, contrast=F
             return result
         previous=ids
     ids,labels=samples[-1]
-    result["after"]=displayed_age_evidence(labels[:NEWEST_BEHAVIOR_HEAD])
+    result["after"]=displayed_age_evidence(labels)
+    result['date_band_count']=len(set(relative_age_interval(x) for x in labels))
+    result['sampled_ids']=len(ids)
     if (len(samples[-2][0])<NEWEST_BEHAVIOR_HEAD or len(ids)<NEWEST_BEHAVIOR_HEAD
-            or before_ids[0]==ids[0] or ordered_extension(before_ids,ids)
+            or before_ids==ids or ordered_extension(before_ids,ids)
             or not result["after"]["displayed_order_consistent"]
-            or len(set(relative_age_interval(x) for x in labels[:NEWEST_BEHAVIOR_HEAD]))<3):
+            or len(set(relative_age_interval(x) for x in labels))<3):
+        result['reason']='INSUFFICIENT_DEPTH_OR_DATE_CONTRAST'
         return result
     if not before["clear_inversions"]:
         # Only the observed, stable Lowest-rating -> Newest UI contrast permits
@@ -588,7 +593,16 @@ def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels
     for round_no in range(NEWEST_BEHAVIOR_ROUNDS+1):
         if blocked(page) or not same_place(page.url,store_key) or not selected(reviews):
             return "ACCESS_RESTRICTED_STOPPED" if blocked(page) else "REVIEW_CONTEXT_LOST"
-        ids,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_HEAD)
+        ids,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_MAX_SAMPLE)
+        if not ids:
+            # Selection can transiently detach the old cards and scroll pane.
+            # Do not record an empty sample as stable order or scroll a stale pane.
+            if evidence is not None:
+                evidence.append(dict(stage='behavioral_feed_wait',round=round_no,reason='CARD_IDS_NOT_AVAILABLE'))
+            if round_no==NEWEST_BEHAVIOR_ROUNDS or time.monotonic()-started>=NEWEST_BEHAVIOR_SECONDS:
+                break
+            page.wait_for_timeout(1200)
+            continue
         samples.append((ids,labels))
         check=behavioral_newest_evidence(before_ids,before_labels,samples,contrast=contrast)
         if evidence is not None:
@@ -598,12 +612,17 @@ def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels
         if (check["reason"] in {"ID_ORDER_UNSTABLE","DATE_ORDER_INCONCLUSIVE"}
                 or round_no==NEWEST_BEHAVIOR_ROUNDS or time.monotonic()-started>=NEWEST_BEHAVIOR_SECONDS):
             break
-        if ids and len(ids)>=NEWEST_BEHAVIOR_HEAD:
+        if ids and (len(ids)>=NEWEST_BEHAVIOR_MAX_SAMPLE or
+                    (len(ids)>=NEWEST_BEHAVIOR_HEAD and displayed_age_evidence(labels)['displayed_order_consistent']
+                     and len(set(relative_age_interval(x) for x in labels))>=3)):
             page.wait_for_timeout(1800)
             continue
         pane=review_pane(page)
         if pane is None:
-            break
+            if evidence is not None:
+                evidence.append(dict(stage='behavioral_feed_wait',round=round_no,reason='REVIEW_PANE_NOT_AVAILABLE'))
+            page.wait_for_timeout(1200)
+            continue
         try:
             point=pane.evaluate("""el=>{
                 const r=el.getBoundingClientRect();
@@ -620,6 +639,14 @@ def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels
         page.mouse.wheel(0,1800)
         page.wait_for_timeout(1800)
     return "NEWEST_SORT_ACTION_OBSERVED_ONLY"
+
+
+def small_feed_verified(first, second, expected, total_recheck):
+    """Exact stable whole visible feed, not evidence of Newest or all history."""
+    return (type(expected) is int and 0<expected<NEWEST_BEHAVIOR_HEAD
+            and type(total_recheck) is int and total_recheck==expected and isinstance(first,list) and first==second
+            and len(first)==expected and len(set(first))==expected
+            and all(isinstance(h,str) and re.fullmatch(r'[0-9a-f]{64}',h) for h in first))
 
 
 def verify_newest_sort(page, store_key, reviews, evidence=None):
@@ -660,10 +687,15 @@ def verify_newest_sort(page, store_key, reviews, evidence=None):
             contrast_ids,contrast_dates=ordered_date_sample(page)
             page.wait_for_timeout(1800)
             stable_ids,stable_dates=ordered_date_sample(page)
+            if contrast_ids!=stable_ids or contrast_dates!=stable_dates:
+                # One bounded settle recheck; never repeat the sort action.
+                contrast_ids,contrast_dates=stable_ids,stable_dates
+                page.wait_for_timeout(1800)
+                stable_ids,stable_dates=ordered_date_sample(page)
             if not context_ok():
                 return failure()
             contrast_ok=(bool(contrast_ids) and contrast_ids==stable_ids and contrast_dates==stable_dates
-                         and bool(before_head) and contrast_ids[0]!=before_head[0]
+                         and bool(before_head) and contrast_ids!=before_head
                          and not ordered_extension(before_head,contrast_ids)
                          and newest_menu_item(page) is None
                          and (displayed_age_evidence(contrast_dates)["clear_inversions"]>0
@@ -1948,7 +1980,7 @@ def maps_language_url(url, language):
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(query), p.fragment))
 
 
-def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True):
+def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False):
     report = {"status": "NOT_STARTED", "phase": "select_startup_tab",
               "overview_selected": False,
               "reviews_selected": False, "initial_unique": 0,
@@ -2211,19 +2243,29 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             return report
 
         fallback_backfill=False
+        small_feed=(stream is not None and stream_recent and type(expected_total) is int
+                    and 0<expected_total<NEWEST_BEHAVIOR_HEAD)
+        if daily_without_frontier and not small_feed:
+            report.update(status='BASELINE_REQUIRED',reason='DAILY_FRONTIER_BOOTSTRAP_REQUIRED')
+            return report
         if recent_limit is not None or stream_recent:
             report["newest_sort_evidence"]=[]
             report["newest_sort_status"] = verify_newest_sort(page, store_key, reviews,report["newest_sort_evidence"])
             if not newest_sort_verified(report["newest_sort_status"]):
-                if (not stream_recent or not allow_stream_fallback or blocked(page) or not same_place(page.url,store_key)
+                if (small_feed and report['newest_sort_status']=='NEWEST_SORT_ACTION_OBSERVED_ONLY'
+                        and not blocked(page) and same_place(page.url,store_key) and selected(reviews)
+                        and newest_menu_item(page) is None):
+                    report.update(effective_mode='small_full_feed',incremental_frontier_allowed=False)
+                elif (not stream_recent or not allow_stream_fallback or blocked(page) or not same_place(page.url,store_key)
                         or not selected(reviews) or newest_menu_item(page) is not None):
                     report["status"] = report["newest_sort_status"]
                     return report
-                fallback_backfill=True
-                count_round_limit,count_second_limit=fallback_limits
-                report.update(effective_mode="bounded_backfill", incremental_frontier_allowed=False,
-                              fallback_reason=report["newest_sort_status"],
-                              count_round_limit=count_round_limit,count_second_limit=count_second_limit)
+                else:
+                    fallback_backfill=True
+                    count_round_limit,count_second_limit=fallback_limits
+                    report.update(effective_mode="bounded_backfill", incremental_frontier_allowed=False,
+                                  fallback_reason=report["newest_sort_status"],
+                                  count_round_limit=count_round_limit,count_second_limit=count_second_limit)
             else:
                 report.update(effective_mode="recent",incremental_frontier_allowed=True)
             page.wait_for_timeout(1800)
@@ -2396,14 +2438,17 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             if not same_place(page.url, store_key) or not selected(reviews):
                 report["status"] = "REVIEW_CONTEXT_LOST"
                 return report
-            if stream is not None:
+            if stream is not None and not small_feed:
                 if report.get("newest_sort_status")=="NEWEST_SORT_BEHAVIOR_VERIFIED":
-                    _,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_HEAD)
+                    _,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_MAX_SAMPLE)
                     dates=displayed_age_evidence(labels)
                     if len(labels)<NEWEST_BEHAVIOR_HEAD or not dates["displayed_order_consistent"]:
                         report.update(newest_sort_status="NEWEST_SORT_BEHAVIOR_LOST",
                                       effective_mode="bounded_backfill",incremental_frontier_allowed=False,
                                       fallback_reason="NEWEST_SORT_BEHAVIOR_LOST")
+                        if not allow_stream_fallback:
+                            report['status']='NEWEST_SORT_BEHAVIOR_LOST'
+                            return report
                         fallback_backfill=True
                         count_round_limit,count_second_limit=fallback_limits
                 state = stream(page, reviews, recent_verified=stream_recent and not fallback_backfill)
@@ -2553,11 +2598,37 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 report["initial_unique"], len(seen), blocked(page)
             )
         if stream is not None:
+            if small_feed:
+                # No persistence callback until the *entire* small visible feed
+                # agrees with the rechecked UI total and a second stable ID read.
+                first=ordered_head(page)
+                page.wait_for_timeout(1800)
+                second=ordered_head(page)
+                total=displayed_reviews_total(page)
+                valid=(not blocked(page) and same_place(page.url,store_key) and selected(reviews)
+                       and report.get('append_only_retained') and len(seen)==expected_total
+                       and first is not None and {bytes.fromhex(h) for h in first}==seen
+                       and small_feed_verified(first,second,expected_total,stable_overview_total(total,total)))
+                if not valid:
+                    report.update(status='SMALL_FEED_UNVERIFIED',full_feed_daily_verified=False)
+                    return report
+                report['stream']=stream(page,reviews,recent_verified=False,full_feed_verified=True)
+                if (blocked(page) or not same_place(page.url,store_key) or not selected(reviews)
+                        or ordered_head(page)!=second
+                        or stable_overview_total(total,displayed_reviews_total(page))!=expected_total):
+                    report.update(status='SMALL_FEED_UNVERIFIED',full_feed_daily_verified=False)
+                    return report
+                report.update(status='STREAM_CAPTURE_FINISHED',stop_reason='SMALL_FULL_FEED_VERIFIED',
+                              full_feed_daily_verified=True,incremental_frontier_allowed=False,effective_mode='small_full_feed')
+                return report
             if report.get("newest_sort_status")=="NEWEST_SORT_BEHAVIOR_VERIFIED":
-                _,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_HEAD)
+                _,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_MAX_SAMPLE)
                 if len(labels)<NEWEST_BEHAVIOR_HEAD or not displayed_age_evidence(labels)["displayed_order_consistent"]:
                     report.update(newest_sort_status="NEWEST_SORT_BEHAVIOR_LOST",effective_mode="bounded_backfill",
                                   incremental_frontier_allowed=False,fallback_reason="NEWEST_SORT_BEHAVIOR_LOST")
+                    if not allow_stream_fallback:
+                        report['status']='NEWEST_SORT_BEHAVIOR_LOST'
+                        return report
             # Flush the final visible batch even when the last wheel reaches a cap.
             report['stream'] = stream(page, reviews, recent_verified=stream_recent and newest_sort_verified(report.get('newest_sort_status')))
             report['status'] = 'STREAM_CAPTURE_FINISHED'
