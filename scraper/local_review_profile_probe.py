@@ -1108,7 +1108,9 @@ def detail_measure(card):
     """Count only known, visibly displayed review-detail labels, not content."""
     return card.evaluate(r"""card => {
         const visible = el => !!el.getClientRects().length;
-        const labels = /^(?:식사 유형|방문 유형|1인당 가격|음식|서비스|분위기|meal type|price per person|food|service|atmosphere)(?:\s*[:：]\s*[1-5]?)?$/i;
+        // Live Ayud details-only More reveals Group size and Wait time.
+        // Count these exact UI labels, never their values or customer prose.
+        const labels = /^(?:식사 유형|방문 유형|1인당 가격|음식|서비스|분위기|meal type|price per person|food|service|atmosphere|group size|wait time)(?:\s*[:：]\s*[1-5]?)?$/i;
         const owner = [...card.querySelectorAll('span,div')].find(el =>
             !el.children.length && /^(?:업체 대표 응답|소유자 답변|Response from the owner|Owner response)$/i.test((el.innerText || '').trim()));
         const found = new Set();

@@ -732,6 +732,28 @@ for(const mode of ['details','owner','unknown']){
         self.assertEqual(rows['owner']['excluded'],1)
         self.assertEqual(rows['unknown']['unresolved'],1)
 
+    @unittest.skipUnless(shutil.which('node'),'Node required for observed details fixture')
+    def test_ayud_more_counts_observed_group_and_wait_labels_not_values_or_owner_text(self):
+        tree=ast.parse(Path(pilot.probe.__file__).read_text(encoding='utf8'))
+        function=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='detail_measure')
+        source=next(n.args[0].value for n in ast.walk(function) if isinstance(n,ast.Call)
+                    and isinstance(n.func,ast.Attribute) and n.func.attr=='evaluate')
+        js=r'''
+const source=JSON.parse(require('fs').readFileSync(0,'utf8'));
+for(const mode of ['before','after','unrelated','owner','hidden','body']){
+ const labels=mode==='before'?['Price per person','₮20,000–40,000…']:
+   mode==='unrelated'?['3-4 people','No wait','Wait time is unrelated prose','Group size preference']:
+   ['Price per person','₮20,000–40,000','Group size','3-4 people','Wait time','No wait'];
+ const nodes=labels.map(innerText=>({innerText,children:[],getClientRects:()=>mode==='hidden'?[]:[1],
+   closest:()=>['owner','body'].includes(mode)?{}:null}));
+ const card={querySelectorAll:()=>nodes};
+ console.log(JSON.stringify([mode,eval('('+source+')')(card)]));
+}
+'''
+        result=subprocess.run(['node','-e',js],input=json.dumps(source),text=True,capture_output=True,check=True)
+        self.assertEqual(dict(json.loads(line) for line in result.stdout.splitlines()),
+                         dict(before=1,after=3,unrelated=0,owner=0,hidden=0,body=0))
+
     def test_journal_refuses_a_different_backend(self):
         with tempfile.TemporaryDirectory() as tmp:
             journal=pilot.AttemptJournal(Path(tmp)/'journal.sqlite3')
@@ -1414,6 +1436,42 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(result['daily_unresolved'],1)
         self.assertFalse(result['observed_frontier_saved'])
         self.assertEqual(result['historical_backlog'],1)
+
+    def test_ayud_57_plus_verified_rating_only_finishes_58_without_replaying_or_mutating_rows(self):
+        records=[card('ayud-fixture-'+str(i),author='Ayud fixture '+str(i)) for i in range(58)]
+        records[4].update(body='',body_scope='NOT_DETECTED',body_absence_evidence='NO_KNOWN_TEXT_NODES',date_label='3 weeks ago')
+        stored=records[:4]+records[5:]
+        self.writer().append(stored,evidence(stored))
+        # Match the production shape: 57 linked rows plus 37 older unlinked
+        # historical rows. Visible-source count is not the total stored count.
+        legacy=[card('older-unlinked-'+str(i),author='Older unrelated author '+str(i)) for i in range(37)]
+        self.api('POST','reviews',body=[item['row'] for item in self.writer().plan(legacy,evidence(legacy))])
+        before=self.saved();self.assertEqual(len(before),94)
+        (Path(self.tmp.name)/'SVReviewMaster').mkdir(exist_ok=True)
+        journal=self.frontier_journal();other=str(uuid4());other_small=str(uuid4())
+        head=[f'{i:064x}' for i in range(30)]
+        journal.record_progress(other,head,set(head),{},frontier_generation=0,unknown_history=True)
+        journal.record_progress(other_small,head[:2],set(head[:2]),{},small_feed_generation=0)
+        other_before=journal.frontier(other);small_before=journal.small_feed(other_small);journal.close()
+        proof=evidence(records);source=hashlib.sha256(records[4]['source_id'].encode()).hexdigest()
+        proof[source].update(more_verified=False,rating_only_verified=False)
+        result,_,_=self.run_frontier_capture(records,proof,small=True)
+        self.assertEqual(result['status'],'BOOTSTRAP_INCOMPLETE')
+        self.assertFalse(result['small_observation_saved'])
+        self.assertEqual(result['held_reasons'],{'more_resolution_unverified':1})
+        self.assertEqual(self.saved(),before)
+        result,_,_=self.run_frontier_capture(records,evidence(records),small=True)
+        self.assertEqual(result['status'],'SMALL_FEED_DAILY_READY');self.assertEqual(result['confirmed_new'],1)
+        self.assertEqual(result['historical_backlog'],0);self.assertTrue(result['small_observation_saved'])
+        after=self.saved();self.assertEqual(len(after),95);self.assertTrue(all(row in after for row in before))
+        self.assertEqual(len(self.api('GET','review_source_links',query={'store_id':'eq.'+self.store['id']})),58)
+        self.assertEqual(sum(not row['has_text'] for row in after),1)
+        journal=self.frontier_journal();self.assertEqual(len(journal.small_feed(self.store['id'])['ids']),58)
+        self.assertEqual(journal.pending_requests(self.store['id']),[])
+        self.assertEqual(journal.frontier(other),other_before);self.assertEqual(journal.small_feed(other_small),small_before);journal.close()
+        result,_,_=self.run_frontier_capture(records,evidence(records),mode='recent',small=True)
+        self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],0)
+        self.assertFalse(result['database_writes']);self.assertEqual(self.saved(),after)
 
     def test_verified_small_bootstrap_keeps_legacy_ambiguity_but_unblocks_daily_new_ids(self):
         legacy=[card('legacy-text',author='Historical A',body='Stored translated text'),

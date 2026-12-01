@@ -810,3 +810,65 @@ git diff --check 통과. 새 단축 URL guard, 다른 UUID/이름/국가/이전 
 매핑 검증, 미확정 inactive receipt 차단과 파일 불변, 실제 CLI plan-only의 무수집/무쓰기,
 기존 writer/receipt/recovery를 포함한다. 로컬 frontier 49개, Ayud frontier 0, pending 0,
 journal quick_check=ok를 확인했다. production Ayud committed baseline도 0이다.
+
+## Run 138 — Ayud details-only 1건 수정 및 마지막 targeted 절차
+
+실제 checkpoint: append-20261201T054757Z-0a1d3a99.json / run 138 / bootstrap.
+성공 7개, Ayud BOOTSTRAP_INCOMPLETE 1개. Ayud는 58/58 관측, 신규 57개,
+historical backlog 1, small_observation_saved=false, 미확정 쓰기 없음이었다.
+로컬 backlog의 정확한 source hash는
+`b3d7d673ffea1d254fb509763b83c79ac08195288a2d2e1b06f7faaceddf4a12`이고
+거절은 more_resolution_unverified다. 현재 live feed에서는 5번째 카드, 5점,
+3 weeks ago, 본문이 없는 rating-only 형태였다. 이름과 본문은 로그에 남기지 않았다.
+
+More 전에는 Price per person만, 후에는 Group size / Wait time 질문도 보였다.
+RfDO5c 상세 영역은 2 -> 6개, 고객 본문 노드는 계속 0개, More는 1 -> 0개,
+문맥/ID 불일치와 클릭 오류는 모두 0이었다. 하지만 기존 detail_measure의 질문 라벨
+allowlist에 두 새 질문이 없어서 측정값이 1 -> 1로 남았다. 따라서 more_verified=false,
+최초 full-feed observation seed의 body/metadata gate가 정상적으로 저장을 막았다.
+legacy ambiguity에 대한 허용 목록에 이 거절을 추가해 우회하지 않는다.
+
+수정은 detail_measure에 실제 관측한 정확한 Group size / Wait time 라벨만 추가한다.
+해당 값(3-4 people / No wait)이나 자유 텍스트, owner reply, 숨겨진 본문은 성공 증거로
+세지 않는다. 실제 동일 카드 재검증: 상세 측정 1 -> 3, more_verified=true,
+rating_only_verified=true, acceptance_rejection 없음. 본문 부재의 반복 구조 검증,
+원본 제어, 고유 source ID와 DB/RPC 중복 방지, observation seed 조건은 변경하지 않는다.
+기존 aggregate BODY_SAMPLE_GAPS는 텍스트 부재도 세는 진단 지표이며, 실제 streaming
+writer는 이 카드의 엄격한 per-card 증거를 사용한다. full_text_verified는 여전히 false다.
+
+실제 데이터 shape는 Ayud stored rows 94, source links 57, 미연결 후보 source link 0이다.
+visible 58개와 전체 DB 행 수를 혼동하지 않는다. 격리 실제 writer 테스트는 57개 linked +
+37개 과거 unlinked 행을 먼저 저장한 뒤, 기존 거절에서는 94개 그대로/observation 없음,
+검증 후 신규 rating-only 1개만 삽입하여 95개/58 links/58-ID observation이 되는지 확인한다.
+기존 행 전부와 다른 매장의 ordered/full-feed observation은 불변이어야 한다.
+후속 daily replay는 신규 0, 원격 쓰기 0, DAILY_COMPLETE를 확인한다. 이는 합성 DB 증거이며
+실제 production 삽입을 이번 작업에서 실행했다는 뜻이 아니다.
+
+다음 production bootstrap 준비 계획은 반드시 최신 run 138을 사용한다. 이전 run 137은
+그 뒤에 성공한 7개를 아직 미완료로 기록하므로 사용하지 않는다:
+
+    $checkpoint138 = Join-Path $env:LOCALAPPDATA 'SVReviewMaster/reports/append-20261201T054757Z-0a1d3a99.json'
+    $base = @('-B','scraper/local_review_append_batch.py','--target-url','https://fourqytbdjxlpwzgvphy.supabase.co')
+    python @base --resume-from $checkpoint138 --mode bootstrap --plan-only
+
+실제 CLI 계획 검증은 Ayud 1개만 선택, receipt preflight 1개, 성공 7개 제외였다.
+실제 쓰기 승인을 받은 실행에서만 --plan-only 대신 --commit을 사용한다.
+통과 조건은 SMALL_FEED_DAILY_READY, 확정 receipt, pending 0, backlog 0,
+small_observation_saved=true이며, 58개/리뷰 불변인 경우 신규 source 1개를 예상한다.
+실제 수가 바뀌면 근거와 새 ID를 구분한다. 과거 전체 범위 완료로 보고하지 않는다.
+
+Ayud bootstrap 확인 뒤, 앞 절의 동일 $names 8개와 $scope를 이용해 recent acceptance를
+준비한다. run 138 --resume-from recent는 성공 매장을 제외하므로 이 8개 acceptance에
+사용하지 않는다. 8개 모두 DAILY_COMPLETE, 새 미해결 ID/uncertain writes 없음,
+receipt 확정과 기존 데이터 보존을 확인한다. 변경 없는 리뷰는 신규 0이 정상이며,
+정당한 신규 ID는 확정 insert로 구분한다. 이 작업에서는 이 8개 수집을 실행하지 않았다.
+
+실제 journal은 전체 파일 digest까지 전후 동일: ordered frontier 53, full-feed observation
+3, pending 0. 다른 57개 매장은 브라우저 수집하지 않았다. main·scheduler·생산 DB의
+데이터/schema/기존 리뷰에는 변경을 가하지 않는다.
+
+최종 검증: Windows Python 181개 중 133 통과·48 fixture 전용 건너뜀,
+격리 writer/PostgreSQL/PostgREST 92개 중 87 통과·5 환경별 건너뜀, dashboard 9개 통과.
+Node DOM fixture는 실제 detail_measure JavaScript를 평가하여 1 -> 3 및 owner/hidden/
+본문/값/자유 텍스트 제외를 확인한다. 오프라인 QA, Python 45파일 문법,
+git diff --check도 통과했다. 생산 insert 성공 여부는 다음 승인된 Ayud bootstrap에서 확인한다.
