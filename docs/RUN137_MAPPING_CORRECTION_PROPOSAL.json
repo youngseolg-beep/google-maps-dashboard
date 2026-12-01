@@ -1,0 +1,63 @@
+{
+  "observed_date_kst": "2026-12-01",
+  "production_modified": false,
+  "auto_apply": false,
+  "approval_required": true,
+  "active_registry_rows_unchanged": 60,
+  "evidence": {
+    "registry": "Production stores SELECT only; both Thailand URLs contain the same exact pair and Google entity ID.",
+    "browser": "Existing authenticated profile; public listing URL, business heading and address only. No authentication export.",
+    "reviews_policy": "Keep all existing rows, keys and source links. No merging, deletion, moving or copying reviews."
+  },
+  "stores": [
+    {
+      "store_id": "bea1abb9-018a-44be-831f-3c89ea76060d",
+      "registered_name": "Saemaeul Ayud",
+      "registered_url": "https://maps.app.goo.gl/TZkBdJpNoYyAXbVB8",
+      "status": "HELD_REDIRECTS_TO_EXISTING_NAADAM",
+      "also_checked_user_url": "https://maps.app.goo.gl/qb57oKUU27T2ctmU8",
+      "observed_listing": {
+        "name": "Saemaeul Sikdang Mongolia",
+        "address": "WW36+4WX, HUD - 15 khoroo, Ulaanbaatar 17011, Mongolia",
+        "place_pair": "0x5d969326f6301cef:0x90899d73cbacfe34",
+        "google_entity_id": "/g/11lcd8y4gc",
+        "canonical_url": "https://www.google.com/maps/place/Saemaeul+Sikdang+Mongolia/@47.9159567,106.9022416,15z/data=!4m6!3m5!1s0x5d969326f6301cef:0x90899d73cbacfe34!8m2!3d47.9028125!4d106.9123126!16s%2Fg%2F11lcd8y4gc"
+      },
+      "duplicate_of_store_id": "2e2a9eae-7bb2-4fc9-8dd8-fcd18d9b9bba",
+      "proposal": "Do not replace Ayud with Naadam automatically. Owner must confirm an alias or supply the distinct Ayud listing/address. Preserve all historical data and keep held until approval."
+    },
+    {
+      "store_id": "c7443830-3972-4f58-adaf-2fae1c3617f9",
+      "registered_name": "Saemaeul Bangkok Siam",
+      "registered_url": "https://www.google.com/maps/place/%EC%83%88%EB%A7%88%EC%9D%84%EC%8B%9D%EB%8B%B9/@13.7475043,100.5395703,17z/data=!4m8!3m7!1s0x30e29f07225ca6c7:0x5f5dc0b64eff0693!8m2!3d13.7475043!4d100.5395703!9m1!1b1!16s%2Fg%2F11rghd7fwy?entry=ttu&g_ep=EgoyMDI2MDUxMS4wIKXMDSoASAFQAw%3D%3D",
+      "status": "HELD_SHARED_CENTRAL_WORLD_LISTING",
+      "observed_listing": {
+        "name": "Saemaeul (새마을식당) - Central World",
+        "address": "Central World 7th Floor, B728, Ratchadamri Rd, Pathum Wan, Bangkok 10330, Thailand",
+        "place_pair": "0x30e29f07225ca6c7:0x5f5dc0b64eff0693",
+        "google_entity_id": "/g/11rghd7fwy",
+        "cid": "6871860495679162003",
+        "canonical_url": "https://www.google.com/maps/place/Saemaeul+(%EC%83%88%EB%A7%88%EC%9D%84%EC%8B%9D%EB%8B%B9)+-+Central+World/@13.7475043,100.5395703,17z/data=!3m1!4b1!4m6!3m5!1s0x30e29f07225ca6c7:0x5f5dc0b64eff0693!8m2!3d13.7475043!4d100.5395703!16s%2Fg%2F11rghd7fwy?hl=en"
+      },
+      "proposed_representative_store_id": "c7443830-3972-4f58-adaf-2fae1c3617f9",
+      "proposal": "Confirm whether this record intends Central World or a distinct Siam outlet. If Central World, approve the canonical URL/name correction on this existing UUID. Do not assume a Siam branch is absent."
+    },
+    {
+      "store_id": "6e9182c4-c11f-491a-a31f-b479da744649",
+      "registered_name": "Saemaeul Thailand",
+      "registered_url": "https://www.google.com/maps/place/%EC%83%88%EB%A7%88%EC%9D%84%EC%8B%9D%EB%8B%B9/@13.7305942,100.397158,11z/data=!4m12!1m2!2m1!1sTHAILAND+SAEMAEUL!3m8!1s0x30e29f07225ca6c7:0x5f5dc0b64eff0693!8m2!3d13.7475043!4d100.5395703!9m1!1b1!15sChFUSEFJTEFORCBTQUVNQUVVTFoTIhF0aGFpbGFuZCBzYWVtYWV1bJIBGmtvcmVhbl9iYXJiZWN1ZV9yZXN0YXVyYW504AEA!16s%2Fg%2F11rghd7fwy?entry=ttu&g_ep=EgoyMDI2MDUwNi4wIKXMDSoASAFQAw%3D%3D",
+      "status": "HELD_SHARED_CENTRAL_WORLD_LISTING",
+      "observed_listing": {
+        "name": "Saemaeul (새마을식당) - Central World",
+        "address": "Central World 7th Floor, B728, Ratchadamri Rd, Pathum Wan, Bangkok 10330, Thailand",
+        "place_pair": "0x30e29f07225ca6c7:0x5f5dc0b64eff0693",
+        "google_entity_id": "/g/11rghd7fwy",
+        "cid": "6871860495679162003",
+        "canonical_url": "https://www.google.com/maps/place/Saemaeul+(%EC%83%88%EB%A7%88%EC%9D%84%EC%8B%9D%EB%8B%B9)+-+Central+World/@13.7475043,100.5395703,17z/data=!3m1!4b1!4m6!3m5!1s0x30e29f07225ca6c7:0x5f5dc0b64eff0693!8m2!3d13.7475043!4d100.5395703!16s%2Fg%2F11rghd7fwy?hl=en"
+      },
+      "proposed_representative_store_id": "c7443830-3972-4f58-adaf-2fae1c3617f9",
+      "proposal": "Confirm whether this is an alias of Central World or a distinct outlet. Only after approval, collect the shared physical listing once under the representative UUID and retain this row/history as an explicit alias; never insert the same feed under both UUIDs."
+    }
+  ],
+  "acceptance_gate": "Do not enable automation until approved registry identifies every legitimate physical store and aliases are explicit. Current code continues to hold all three records; no registry correction is applied by this proposal."
+}

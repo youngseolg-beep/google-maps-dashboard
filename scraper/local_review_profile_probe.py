@@ -468,10 +468,24 @@ def relative_age_interval(label):
 def displayed_age_evidence(labels):
     bands=[relative_age_interval(x) for x in labels]
     known=[b for b in bands if b is not None]
-    inversions=sum(a[0]>b[1] for i,a in enumerate(known) for b in known[i+1:])
-    informative=sum(a[1]<b[0] for i,a in enumerate(known) for b in known[i+1:])
+    # Observed Maps labels such as 1/2/3 months (or years) are ordinal
+    # display buckets. Comparing their numeric ranks within the SAME unit
+    # does not invent publication timestamps or narrow uncertain age bands.
+    ranks=[]
+    for label,band in zip(labels,bands):
+        value=re.sub(r'^(?:edited|updated)\s*[:·-]?\s*','',label.strip(),flags=re.I) if band else ''
+        value=re.sub(r'\s*[·(]?\s*(?:edited|updated)\)?$','',value,flags=re.I)
+        match=re.fullmatch(r'(\d+|a|an|one)\s+(second|minute|hour|day|week|month|year)s?\s+ago',value,re.I)
+        ranks.append((match[2].lower(),int(match[1]) if match[1].isdigit() else 1) if match else None)
+    pairs=[(a,b,ranks[i],ranks[j]) for i,a in enumerate(bands) for j,b in enumerate(bands) if j>i and a and b]
+    def same_unit(a,b):return a is not None and b is not None and a[0]==b[0]
+    ordinal_inversions=sum(same_unit(ra,rb) and ra[1]>rb[1] for a,b,ra,rb in pairs)
+    ordinal_progressions=sum(same_unit(ra,rb) and ra[1]<rb[1] for a,b,ra,rb in pairs)
+    inversions=sum(a[0]>b[1] or (same_unit(ra,rb) and ra[1]>rb[1]) for a,b,ra,rb in pairs)
+    informative=sum(a[1]<b[0] or (same_unit(ra,rb) and ra[1]<rb[1]) for a,b,ra,rb in pairs)
     return {"sample_size":len(labels),"parseable":len(known),"unknown":len(labels)-len(known),
             "clear_inversions":inversions,"clear_newer_before_older_pairs":informative,
+            "same_unit_label_inversions":ordinal_inversions,"same_unit_label_progressions":ordinal_progressions,
             "displayed_order_consistent":bool(labels) and len(known)==len(labels) and not inversions and informative>0,
             "absolute_dates_verified":False,"publication_order_verified":False}
 
@@ -589,6 +603,7 @@ def behavioral_newest_evidence(before_ids, before_labels, samples, *, contrast=F
 def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels, evidence, *, contrast=False):
     """Bounded normal scrolling; no force click, sort retries or account changes."""
     samples=[]
+    reveal_attempts=0
     started=time.monotonic()
     for round_no in range(NEWEST_BEHAVIOR_ROUNDS+1):
         if blocked(page) or not same_place(page.url,store_key) or not selected(reviews):
@@ -601,6 +616,11 @@ def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels
                 evidence.append(dict(stage='behavioral_feed_wait',round=round_no,reason='CARD_IDS_NOT_AVAILABLE'))
             if round_no==NEWEST_BEHAVIOR_ROUNDS or time.monotonic()-started>=NEWEST_BEHAVIOR_SECONDS:
                 break
+            if round_no>0 and reveal_attempts<3:
+                reveal_attempts+=1
+                reveal=reveal_initial_cards(page,store_key,reviews)
+                if evidence is not None:
+                    evidence.append(dict(stage='post_sort_summary_reveal',attempt=reveal_attempts,result=reveal))
             page.wait_for_timeout(1200)
             continue
         samples.append((ids,labels))
@@ -643,13 +663,13 @@ def verify_behavioral_newest(page, store_key, reviews, before_ids, before_labels
 
 def small_feed_verified(first, second, expected, total_recheck):
     """Exact stable whole visible feed, not evidence of Newest or all history."""
-    return (type(expected) is int and 0<expected<NEWEST_BEHAVIOR_HEAD
+    return (type(expected) is int and 0<expected<=MAX_COUNT_BODY_AUDIT
             and type(total_recheck) is int and total_recheck==expected and isinstance(first,list) and first==second
             and len(first)==expected and len(set(first))==expected
             and all(isinstance(h,str) and re.fullmatch(r'[0-9a-f]{64}',h) for h in first))
 
 
-def verify_newest_sort(page, store_key, reviews, evidence=None):
+def verify_newest_sort(page, store_key, reviews, evidence=None, *, allow_full_feed=False):
     """Require explicit state or a discriminating, stable UI/date/ID transition."""
     def context_ok():
         return not blocked(page) and same_place(page.url, store_key) and selected(reviews)
@@ -750,6 +770,14 @@ def verify_newest_sort(page, store_key, reviews, evidence=None):
                          "date_evidence":displayed_age_evidence(after_labels)})
     if explicit:
         return "NEWEST_SORT_UI_VERIFIED"
+    if (allow_full_feed and after_head and after_labels and
+            len(set(after_labels))==1 and relative_age_interval(after_labels[0]) is not None):
+        # A tied head cannot prove Newest. The caller may instead verify the
+        # ENTIRE bounded feed; spend its unchanged budget on coverage, not
+        # repeatedly sampling the same non-discriminating date bucket.
+        if evidence is not None:
+            evidence.append(dict(stage='full_feed_required',reason='TIED_DATE_HEAD_SORT_UNVERIFIED'))
+        return 'NEWEST_SORT_ACTION_OBSERVED_ONLY'
     return verify_behavioral_newest(page,store_key,reviews,before_head,before_labels,evidence,contrast=contrast_observed)
 
 
@@ -799,7 +827,7 @@ def observe(page, seen, id_cache):
     return len(seen), retained
 
 
-def wheel_step(mode, append_only, viewport_height):
+def wheel_step(mode, append_only, viewport_height, *, full_feed=False):
     """Opt-in benchmark: use a larger ordinary wheel step only if cards persist.
 
     Baseline behavior is unchanged. If the page starts recycling cards,
@@ -807,6 +835,11 @@ def wheel_step(mode, append_only, viewport_height):
     """
     if mode != "adaptive" or not append_only:
         return 900
+    if full_feed:
+        # Only the <=250-card whole-feed path. Long rendered rows otherwise
+        # spend the unchanged store deadline traversing already retained cards.
+        # Keep the ordinary pointer/wheel and 1800ms wait; no scrollTop writes.
+        return min(3600,max(900,int(viewport_height*4)))
     return min(1800, max(900, int(viewport_height * 2)))
 
 
@@ -1980,7 +2013,7 @@ def maps_language_url(url, language):
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(query), p.fragment))
 
 
-def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False):
+def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False, allow_bounded_full_feed=True):
     report = {"status": "NOT_STARTED", "phase": "select_startup_tab",
               "overview_selected": False,
               "reviews_selected": False, "initial_unique": 0,
@@ -2245,16 +2278,21 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
         fallback_backfill=False
         small_feed=(stream is not None and stream_recent and type(expected_total) is int
                     and 0<expected_total<NEWEST_BEHAVIOR_HEAD)
-        if daily_without_frontier and not small_feed:
+        full_feed_eligible=(stream is not None and stream_recent and type(expected_total) is int
+                            and 0<expected_total<=MAX_COUNT_BODY_AUDIT and (small_feed or allow_bounded_full_feed))
+        if daily_without_frontier and not full_feed_eligible:
             report.update(status='BASELINE_REQUIRED',reason='DAILY_FRONTIER_BOOTSTRAP_REQUIRED')
             return report
+        if daily_without_frontier and full_feed_eligible:
+            small_feed=True
         if recent_limit is not None or stream_recent:
             report["newest_sort_evidence"]=[]
-            report["newest_sort_status"] = verify_newest_sort(page, store_key, reviews,report["newest_sort_evidence"])
+            report["newest_sort_status"] = verify_newest_sort(page, store_key, reviews,report["newest_sort_evidence"],allow_full_feed=full_feed_eligible)
             if not newest_sort_verified(report["newest_sort_status"]):
-                if (small_feed and report['newest_sort_status']=='NEWEST_SORT_ACTION_OBSERVED_ONLY'
+                if (full_feed_eligible and report['newest_sort_status']=='NEWEST_SORT_ACTION_OBSERVED_ONLY'
                         and not blocked(page) and same_place(page.url,store_key) and selected(reviews)
                         and newest_menu_item(page) is None):
+                    small_feed=True
                     report.update(effective_mode='small_full_feed',incremental_frontier_allowed=False)
                 elif (not stream_recent or not allow_stream_fallback or blocked(page) or not same_place(page.url,store_key)
                         or not selected(reviews) or newest_menu_item(page) is not None):
@@ -2488,7 +2526,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             before = len(seen)
             page.mouse.move(box["x"] + box["width"]/2, box["y"] + box["height"]/2)
             step = wheel_step(
-                scroll_mode, report["append_only_retained"], box["height"]
+                scroll_mode, report["append_only_retained"], box["height"],full_feed=small_feed
             )
             page.mouse.wheel(0, step)
             if step > 900:

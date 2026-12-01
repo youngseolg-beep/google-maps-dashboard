@@ -40,6 +40,7 @@ class AttemptJournal:
             self.db.execute('CREATE TABLE IF NOT EXISTS historical_backlog (store_id TEXT NOT NULL, source_hash TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(store_id,source_hash))')
             self.db.execute('CREATE TABLE IF NOT EXISTS backfill_progress (store_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,max_observed INTEGER NOT NULL,reconcile_next INTEGER NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS daily_frontiers (store_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, head TEXT NOT NULL, unknown_history INTEGER NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS small_feed_observations (store_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,ids TEXT NOT NULL)')
 
     def close(self):
         self.db.close()
@@ -51,12 +52,36 @@ class AttemptJournal:
     def backlog(self, store_id):
         return dict(self.db.execute('SELECT source_hash,reason FROM historical_backlog WHERE store_id=?',(store_id,)))
 
-    def record_progress(self, store_id, observed, known, held, *, frontier_generation=None, unknown_history=None):
+    def small_feed(self,store_id):
+        row=self.db.execute('SELECT generation,ids FROM small_feed_observations WHERE store_id=?',(store_id,)).fetchone()
+        if row is None:return None
+        try:ids=json.loads(row[1])
+        except (ValueError,TypeError):raise ValueError('SMALL_FEED_OBSERVATION_INVALID') from None
+        if (type(row[0]) is not int or row[0]<1 or not isinstance(ids,list) or not 0<len(ids)<=250
+                or any(not valid(h,HEX) for h in ids) or len(set(ids))!=len(ids)):
+            raise ValueError('SMALL_FEED_OBSERVATION_INVALID')
+        return dict(generation=row[0],ids=ids)
+
+    def record_progress(self, store_id, observed, known, held, *, frontier_generation=None, unknown_history=None, small_feed_generation=None):
         """Save observed progress and outstanding IDs atomically, without advancing a DB baseline."""
         if (not valid(store_id,UUID) or len(set(observed))!=len(observed)
                 or any(not valid(h,HEX) for h in observed)):
             raise ValueError('LOCAL_PROGRESS_INVALID')
         with self.db:
+            if small_feed_generation is not None:
+                if type(small_feed_generation) is not int or small_feed_generation<0 or not 0<len(observed)<=250:
+                    raise ValueError('SMALL_FEED_SCOPE_INVALID')
+                # Lock before CAS; this is an observation set, never a short
+                # ordered frontier, committed DB baseline or identity link.
+                self.db.execute('UPDATE small_feed_observations SET generation=generation WHERE store_id=?',(store_id,))
+                prior=self.small_feed(store_id)
+                if (prior['generation'] if prior else 0)!=small_feed_generation:
+                    raise ValueError('SMALL_FEED_GENERATION_CONFLICT')
+                pending=self.db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='source_requests'").fetchone()
+                if pending and self.db.execute('SELECT 1 FROM source_requests WHERE store_id=? AND result IS NULL LIMIT 1',(store_id,)).fetchone():
+                    raise ValueError('SMALL_FEED_PENDING_REQUEST')
+                self.db.execute('INSERT INTO small_feed_observations VALUES (?,?,?) ON CONFLICT(store_id) DO UPDATE SET generation=excluded.generation,ids=excluded.ids',
+                                (store_id,small_feed_generation+1,json.dumps(observed)))
             for source in set(self.backlog(store_id)).intersection(known):
                 self.db.execute('DELETE FROM historical_backlog WHERE store_id=? AND source_hash=?',(store_id,source))
             for source in observed:

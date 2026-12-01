@@ -643,3 +643,111 @@ Google 내부 원인이나 모든 리뷰의 절대 게시 순서는 확인하지
 45 Python 파일 문법 및 git diff --check 통과. 합성 실제 writer에서 소규모 bootstrap 후
 daily 신규 1개 삽입, 재실행 0개 삽입·0회 원격 쓰기, 기존 행 보존·짧은 frontier 없음,
 미해결 후보의 daily 완료 차단을 확인했다. 기존 응답 유실·receipt 복구 테스트도 유지했다.
+
+## Run 136/137 — 남은 10개 매장 처리와 승인 게이트
+
+Run 136: bootstrap 12개 중 frontier 4개, bounded-full-feed 준비 1개, 정렬 미확인 5개,
+legacy 미해결 small feed 2개. Run 137: DAILY_COMPLETE 50 / BASELINE_REQUIRED 5 /
+PARTIAL_NO_READY_ROWS 2 / MAPPING_HELD 3. 당시 로컬 ordered frontier는 49개이며
+50번째 일일 성공은 full-feed 경로다. 이 작업은 성공 50개를 재수집하지 않았다.
+
+### 근거에 따른 수집 수정
+
+- Caulfield: 실제 표시 `a year ago / 2 years ago / 3 years ago`.
+  Melbourne CBD: `a month ago / 2 months ago / 3 months ago`.
+  n±1 오차 구간만 비교하면 서로 겹쳐서 숫자 순서까지 잃고 있었다.
+  같은 단위의 표시 숫자 순서/역전을 추가로 검사한다. 절대 게시 시간을 추정하지 않으며,
+  기존 UI 전후의 구분되는 변화·안정적인 고유 ID·3개 날짜 구간·역전 없음은 유지한다.
+- Dunnan/Taipei: Newest 클릭 직후 전역 카드 ID가 실제로 0개였다. 메뉴 재확인이나
+  Escape 이전부터 발생하므로 selector 중복이나 Escape 원인으로 추정하지 않는다.
+  실제 summary pane은 Dunnan 686/853px, Taipei 686/777px(viewport/scrollHeight)이었고,
+  기존 정상 600px wheel 1회와 추가 대기 뒤 10개 카드가 나타났다.
+  기존 reveal_initial_cards를 정렬 후 최대 3회 재사용한다. canvas/문맥 검증과 기존
+  12-round/45초 정렬 예산을 유지하며 반복 Sort 클릭, selector 교체, 강제 클릭은 없다.
+- Bangkae: 초기 50개가 모두 `a year ago`였다. 이를 Newest 검증 성공으로 바꾸지 않는다.
+  기존 250개 본문 감사 한도 안에서만 전체 visible feed 대안을 허용한다.
+  batch의 기존 ordered frontier 매장은 이 새 대안으로 전환하지 않는다. 명시적 bootstrap,
+  frontier 없는 매장, 또는 기존 full-feed observation 매장으로 적용 범위를 제한한다.
+  동률 표본에서 불필요한 정렬 표본 재시도 대신 전체 ID 집합을 검증한다.
+  보존되는 DOM일 때만 bounded full-feed의 정상 wheel을 4 viewport(최대 3600px)로
+  적용한다. 일반 daily/frontier wheel은 그대로이며 1800ms 대기·180초 매장 예산도 유지한다.
+  ID 누락/중복/DOM 재활용/총수 변경/불완전 피드이면 전체 피드 성공은 금지한다.
+  최종 실제 run_once 읽기 전용 검증: 125/125, 97.9초, SMALL_FULL_FEED_VERIFIED.
+- 기존 1~29 경로를 위의 bounded 1~250 전체 피드 경로로 일반화했다. 충분히 검증된
+  Newest가 있으면 기존 30-ID bootstrap을 우선 사용한다. 전체 피드 전략은 Newest나
+  과거 전체 범위를 보장하지 않고 ordered frontier / DB baseline을 만들지 않는다.
+
+### 소규모 legacy backlog와 신규 일일 관측의 분리
+
+Sihanoukville의 16개, Sila의 2개를 실제 본문 감사한 결과 acceptance 거절은 0개였다.
+미해결은 Sihanoukville의 legacy body 불일치 4개와 rating-only 날짜 변화 1개,
+Sila의 legacy body 불일치 2개다. 현재 원문 길이와 저장된 본문 길이/해시가 다르며,
+과거 번역이나 편집 중 무엇이 원인인지는 확인하지 못했다. 이름·별점만으로 강제 연결하지 않는다.
+rating-only 11 months -> a year 역시 동일 리뷰의 독립적인 증거로 취급하지 않는다.
+
+기존 private SQLite journal에 small_feed_observations(store_id,generation,ids)를
+CREATE IF NOT EXISTS로 추가한다. 1~250개의 검증된 전체 ID 집합(해시)만 저장하며
+짧은 ordered frontier나 DB 커밋 baseline이 아니다. 기존 테이블/receipt는 바꾸지 않는다.
+이 로컬 테이블은 다음 승인된 실행에서 생성되며, 이번 읽기 전용 검증에서는 실제
+운영 journal을 열어 생성하거나 변경하지 않았다. Supabase migration은 필요 없다.
+
+명시적 bootstrap에서 본문/metadata가 검증됐고 legacy identity만 모호한 관측은
+backlog를 그대로 남긴 채 observation set을 seed할 수 있다. 이후 daily는 전체 피드를
+다시 확인하고, 이전 set에 없던 ID의 미확정 저장만 daily 완료를 막는다. 과거 보류 ID도
+매번 정상 acceptance 경로를 거치므로 해결 기회를 잃지 않는다.
+새로운 미해결 ID, 불완전 snapshot, 미확정 POST/receipt는 observation set 진전을 막는다.
+generation CAS와 backlog 기록은 한 SQLite transaction이며 pending 요청을 재검사한다.
+손상된 set은 사용하지 않는다. body/metadata 거절은 최초 bootstrap seed도 막는다.
+과거 7개는 삭제·이동·병합·재키잉하지 않으며 historical_identity_pending으로 명시한다.
+
+### 매핑 — 적용하지 않은 승인용 제안
+
+RUN137_MAPPING_CORRECTION_PROPOSAL.json에 공개 listing 이름/주소/canonical URL,
+production SELECT에서 확인한 UUID/기존 URL, 승인 필요 사항을 기록했다.
+
+- Ayud의 등록 URL과 사용자 URL 모두 현재 Naadam의 Saemaeul Sikdang Mongolia,
+  WW36+4WX, HUD - 15 khoroo, Ulaanbaatar 17011로 안정적으로 이동했다.
+  별도 Ayud 매장이 없는 것으로 단정하지 않는다. 별도 listing을 받거나 alias임을
+  승인하기 전까지 계속 보류한다. Naadam URL로 자동 교체하면 중복 수집이 된다.
+- Bangkok Siam / Thailand의 두 production URL은 같은 pair/entity/좌표를 가리킨다.
+  해당 CID의 실제 공개 listing은 Saemaeul - Central World, Central World 7th Floor,
+  B728, Ratchadamri Rd, Pathum Wan, Bangkok 10330이다. 두 레코드가 구성상 같은
+  물리 listing을 가리키는 것은 확인됐지만, 원래 의도한 지점도 같은지는 사업 확인이 필요하다.
+  Siam 명칭 수정 및 Thailand alias/별도 지점 여부를 승인받기 전에는 활성 상태나 URL을
+  수정하지 않는다. 기존 리뷰를 대표 UUID로 옮기거나 양쪽에 동일 피드를 삽입하지 않는다.
+
+### 다음 controlled acceptance — 이번에는 실행하지 않음
+
+    $checkpoint137 = Join-Path $env:LOCALAPPDATA 'SVReviewMaster/reports/append-20261201T022620Z-027eee6a.json'
+    python -B scraper/local_review_append_batch.py --target-url https://fourqytbdjxlpwzgvphy.supabase.co --resume-from $checkpoint137 --mode bootstrap --plan-only
+
+실제 로컬 checkpoint 선택 검사에서 미완료 7개, receipt preflight 7개, 성공 50개 제외,
+mapping-held 3개 제외를 확인했다. PARTIAL_NO_READY_ROWS를 전부 재실행하지 않고,
+전체 피드 확인 + daily 미해결이 있는 매장만 명시적 bootstrap으로 재개한다.
+별도 승인 후 이 7개 bootstrap을 먼저 수행하고 같은 7개 exact --store-name 대상으로
+recent acceptance를 한다. --resume-from daily 모드로 small bootstrap을 암묵 수행하지 않는다.
+
+매핑 승인 후 최종 all-store acceptance는 승인된 모든 실제 지점을 포함해야 한다.
+등록 60개를 임의로 57개로 간주하거나 alias 승인을 받지 않고 제외해 성공률을 올리지 않는다.
+합격 조건: 모든 legitimate source의 DAILY_COMPLETE, 새 ID에 대한 확정 insert/기존 source
+receipt, pending 0, 기존 리뷰 불변, historical backlog 유지, 적절한 frontier 또는 검증된
+전체 집합, NEW first_seen_run_id 호환성. 실제 신규 insert가 0개일 수는 있다.
+이 작업에서는 Supabase SELECT와 읽기 전용 브라우저만 사용했고, 프로덕션 write,
+전체 production crawl, scheduler 활성화, legacy workflow 변경은 하지 않았다.
+
+최종 읽기 전용 browser 결과: Caulfield 30-ID / 25.2초, Melbourne CBD 30-ID / 29.4초,
+Dunnan 30-ID / 25.9초, Taipei 30-ID / 27.9초가 Newest 행동 검증을 통과했다.
+Taiwan 최종 두 실행은 diagnostic override 없이 실제 run_once 경로를 사용했다.
+Bangkae는 Newest 미확인을 유지한 채 실제 run_once에서 125/125 전체 visible 집합을
+97.9초에 확인했다. 이는 실제 body 125개 저장 성공이나 전체 역사 보장을 뜻하지 않는다.
+Sihanoukville 16개와 Sila 2개의 실제 본문 acceptance 거절은 0개이며, identity 보류
+5+2개는 그대로 남긴다. 해당 매장의 bootstrap 후 일일 신규 삽입/무변경 재실행은
+실제 SourceWriter와 격리 PostgreSQL/PostgREST의 합성 데이터로 검증했다.
+이번 작업은 production bootstrap/insert나 실제 60매장 acceptance 실행이 아니다.
+
+최종 회귀: Windows Python 174개 중 127 통과·47 DB fixture 전용 건너뜀,
+격리 writer/PostgreSQL/PostgREST 85개 중 81 통과·4 환경별 건너뜀, dashboard 9개 통과.
+실제 합성 crawl_runs -> dashboard 연동, 신규/중복 source, legacy body 차이와 rating-only
+날짜 변화 보류, observation CAS, 새 ID 미해결 시 baseline 유지, POST 응답 유실 후
+receipt GET-only 복구, 125개 full-feed replay/기존 행 불변을 포함한다.
+프로덕션 SQL migration은 없으며 로컬 journal 추가 테이블만 다음 승인된 실행에 생성된다.

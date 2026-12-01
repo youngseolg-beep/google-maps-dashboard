@@ -158,6 +158,21 @@ try {
         option.click.assert_called_once_with(timeout=5000)
         self.assertTrue(next(e for e in proof if e['stage']=='lowest_rating_contrast')['stable_discriminating_head'])
 
+    def test_tied_head_may_request_whole_feed_but_never_claim_newest(self):
+        before,dates,samples=self.sort_samples();page=Mock();option=Mock()
+        option.get_attribute.return_value='false'
+        page.get_by_role.return_value.filter.return_value.count.return_value=1
+        options=[dict(label=label,role='menuitemradio',state={'aria-checked':'false','aria-selected':None,'aria-pressed':None,'aria-current':None},native_checked=[],indicators=[])
+                 for label in ('most relevant','newest','highest rating','lowest rating')]
+        with patch.object(pilot.probe,'blocked',return_value=False),patch.object(pilot.probe,'same_place',return_value=True), \
+             patch.object(pilot.probe,'selected',return_value=True),patch.object(pilot.probe,'sort_menu_evidence',return_value=options), \
+             patch.object(pilot.probe,'newest_menu_item',side_effect=[option,None,option,None]), \
+             patch.object(pilot.probe,'ordered_date_sample',side_effect=[(before,dates),(samples[-1][0],['a year ago']*30)]), \
+             patch.object(pilot.probe,'verify_behavioral_newest') as verify:
+            proof=[];result=pilot.probe.verify_newest_sort(page,'fixture',Mock(),proof,allow_full_feed=True)
+        self.assertEqual(result,'NEWEST_SORT_ACTION_OBSERVED_ONLY')
+        verify.assert_not_called();self.assertEqual(proof[-1]['reason'],'TIED_DATE_HEAD_SORT_UNVERIFIED')
+
     def test_legacy_duplicate_candidates_are_read_only_and_not_identity_proof(self):
         from review_source_reconcile import legacy_duplicate_candidates
         rows=[dict(store_id='one',author='Fixture',rating=5,text='A'*50,date='a month ago'),
@@ -403,13 +418,53 @@ try {
         # A shared first review is allowed only with a discriminating changed order.
         self.assertTrue(pilot.probe.behavioral_newest_evidence([ids[0]]+before, ['2 years ago']+dates,[(ids,labels)]*2)['verified'])
 
+    def test_observed_same_unit_numeric_labels_preserve_ordinal_evidence_without_timestamps(self):
+        for unit in ('month','year'):
+            labels=[f'a {unit} ago']*10+[f'2 {unit}s ago']*10+[f'3 {unit}s ago']*10
+            check=pilot.probe.displayed_age_evidence(labels)
+            self.assertTrue(check['displayed_order_consistent'])
+            self.assertFalse(check['absolute_dates_verified'])
+            self.assertFalse(check['publication_order_verified'])
+            self.assertGreater(pilot.probe.displayed_age_evidence(labels[::-1])['clear_inversions'],0)
+            ids=['ordinal'+str(i) for i in range(30)]
+            self.assertTrue(pilot.probe.behavioral_newest_evidence(['before'+str(i) for i in range(8)],
+                [f'3 {unit}s ago',f'a {unit} ago']+[f'2 {unit}s ago']*6,[(ids,labels)]*2)['verified'])
+            self.assertFalse(pilot.probe.behavioral_newest_evidence(ids,labels,[(ids,labels)]*2)['verified'])
+        self.assertFalse(pilot.probe.displayed_age_evidence(['a month ago']*30)['displayed_order_consistent'])
+
+    def test_small_observation_generation_and_pending_guard_are_atomic(self):
+        from review_source_attempt_journal import AttemptJournal
+        with tempfile.TemporaryDirectory() as tmp:
+            a=AttemptJournal(Path(tmp)/'small.sqlite3');b=AttemptJournal(Path(tmp)/'small.sqlite3')
+            sid=str(uuid4());ids=['a'*64,'b'*64]
+            try:
+                a.record_progress(sid,ids,set(),{},small_feed_generation=0,unknown_history=True)
+                before=a.small_feed(sid)
+                with self.assertRaisesRegex(ValueError,'GENERATION_CONFLICT'):
+                    b.record_progress(sid,['c'*64],set(),{},small_feed_generation=0)
+                self.assertEqual(a.small_feed(sid),before)
+                self.assertNotIn('c'*64,a.backlog(sid))
+                a.prepare_request(dict(p_operation_id=str(uuid4()),p_store_id=sid,p_items=[],p_finalize=None))
+                with self.assertRaisesRegex(ValueError,'PENDING_REQUEST'):
+                    a.record_progress(sid,ids,set(),{},small_feed_generation=1)
+                self.assertEqual(a.small_feed(sid),before)
+                self.assertIsNone(a.frontier(sid))
+                with a.db:a.db.execute('UPDATE small_feed_observations SET ids=? WHERE store_id=?',('["invalid"]',sid))
+                with self.assertRaisesRegex(ValueError,'OBSERVATION_INVALID'):a.small_feed(sid)
+            finally:a.close();b.close()
+
     def test_small_feed_requires_exact_stable_complete_ids_and_rechecked_total(self):
         ids=[f'{i:064x}' for i in range(4)]
         self.assertTrue(pilot.probe.small_feed_verified(ids,ids,4,4))
+        complete=[f'{i:064x}' for i in range(125)]
+        self.assertTrue(pilot.probe.small_feed_verified(complete,complete,125,125))
         for a,b,n,total in [(ids,ids,5,5),(ids,ids,4,5),(ids,ids[::-1],4,4),
-                            ([ids[0]]*4,[ids[0]]*4,4,4),(ids,ids,30,30),([],[],0,0),
+                            ([ids[0]]*4,[ids[0]]*4,4,4),(ids,ids,251,251),([],[],0,0),
                             (['bad'],['bad'],1,1)]:
             self.assertFalse(pilot.probe.small_feed_verified(a,b,n,total))
+        self.assertEqual(pilot.probe.wheel_step('adaptive',True,686,full_feed=True),2744)
+        self.assertEqual(pilot.probe.wheel_step('adaptive',True,686),1372)
+        self.assertEqual(pilot.probe.wheel_step('adaptive',False,686,full_feed=True),900)
 
     def test_sort_failure_resume_is_allowlisted_and_preserves_completed_scope(self):
         tasks,report=self.resume_fixture()
@@ -421,6 +476,17 @@ try {
         report['stores'][1]['status']='ACCESS_RESTRICTED_STOPPED'
         with self.assertRaisesRegex(ValueError,'MANUAL_REVIEW'):
             batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
+
+    def test_only_explicit_bootstrap_can_retry_verified_small_partial_from_daily_checkpoint(self):
+        tasks,report=self.resume_fixture()
+        report['stores'][0].update(status='PARTIAL_NO_READY_ROWS',small_full_feed_verified=True,daily_status='PARTIAL',daily_unresolved=2)
+        selected,_=batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
+        self.assertIn(tasks[0],selected);self.assertNotIn(tasks[3],selected);self.assertNotIn(tasks[4],selected)
+        selected,_=batch.select_resume_tasks(tasks,report,'recent','fixture')
+        self.assertNotIn(tasks[0],selected)
+        report['stores'][0]['small_full_feed_verified']=False
+        selected,_=batch.select_resume_tasks(tasks,report,'bootstrap','fixture')
+        self.assertNotIn(tasks[0],selected)
 
     def test_behavioral_browser_probe_is_bounded_and_context_guarded(self):
         before,dates,samples=self.sort_samples()
@@ -453,12 +519,25 @@ try {
         with patch.object(pilot.probe,'blocked',return_value=False), \
              patch.object(pilot.probe,'same_place',return_value=True), \
              patch.object(pilot.probe,'selected',return_value=True), \
-             patch.object(pilot.probe,'ordered_date_sample',return_value=(None,[])):
+             patch.object(pilot.probe,'ordered_date_sample',return_value=(None,[])), \
+             patch.object(pilot.probe,'reveal_initial_cards',return_value='SUMMARY_PANE_UNVERIFIED') as reveal:
             result=pilot.probe.verify_behavioral_newest(page,'fixture',Mock(),before,dates,proof)
         self.assertEqual(result,'NEWEST_SORT_ACTION_OBSERVED_ONLY')
         self.assertEqual(page.wait_for_timeout.call_count,pilot.probe.NEWEST_BEHAVIOR_ROUNDS)
         page.mouse.wheel.assert_not_called()
-        self.assertTrue(all(p['reason']=='CARD_IDS_NOT_AVAILABLE' for p in proof))
+        self.assertEqual(reveal.call_count,3)
+        self.assertTrue(all(p['reason']=='CARD_IDS_NOT_AVAILABLE' for p in proof if p['stage']=='behavioral_feed_wait'))
+
+    def test_post_sort_empty_feed_reuses_verified_summary_reveal_then_requires_order_evidence(self):
+        before,dates,samples=self.sort_samples();page=Mock();proof=[]
+        with patch.object(pilot.probe,'blocked',return_value=False),patch.object(pilot.probe,'same_place',return_value=True), \
+             patch.object(pilot.probe,'selected',return_value=True), \
+             patch.object(pilot.probe,'ordered_date_sample',side_effect=[(None,[]),(None,[]),samples[-1],samples[-1]]), \
+             patch.object(pilot.probe,'reveal_initial_cards',return_value='SUMMARY_PANE_WHEEL') as reveal:
+            status=pilot.probe.verify_behavioral_newest(page,'fixture',Mock(),before,dates,proof)
+        self.assertEqual(status,'NEWEST_SORT_BEHAVIOR_VERIFIED')
+        reveal.assert_called_once()
+        self.assertTrue(proof[-1]['verified']);self.assertFalse(proof[-1]['full_coverage_verified'])
 
     def test_actionable_rejection_is_one_primary_category(self):
         raw=card('rejected')
@@ -1184,7 +1263,7 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
 
 
 
-    def run_frontier_capture(self,records,proof,*,mode='bootstrap',verified=True,stop=None,verify_receipts=False,small=False):
+    def run_frontier_capture(self,records,proof,*,mode='bootstrap',verified=True,stop=None,verify_receipts=False,small=False,small_ui=False):
         (Path(self.tmp.name)/'SVReviewMaster').mkdir(exist_ok=True)
         task=dict(key='frontier-fixture',store_id=self.store['id'],name=self.store['store_name'],
                   country='Synthetic',pair='fixture',url='https://www.google.com/maps/place/fixture')
@@ -1200,12 +1279,14 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         def capture(*args,stream,**kwargs):
             self.assertTrue(kwargs['stream_recent'])
             self.assertFalse(kwargs['allow_stream_fallback'])
+            if mode=='recent' and not small and not kwargs['daily_without_frontier']:
+                self.assertFalse(kwargs['allow_bounded_full_feed'])
             if not verified:
                 return dict(status='NEWEST_SORT_ACTION_OBSERVED_ONLY',expected_total_user_observed=1000)
             if small:
                 stream(page,Mock(),recent_verified=False,full_feed_verified=True)
                 return dict(status='STREAM_CAPTURE_FINISHED',stop_reason='SMALL_FULL_FEED_VERIFIED',
-                            full_feed_daily_verified=True,newest_sort_status='NEWEST_SORT_ACTION_OBSERVED_ONLY',
+                            full_feed_daily_verified=True,newest_sort_status='NEWEST_SORT_UI_VERIFIED' if small_ui else 'NEWEST_SORT_ACTION_OBSERVED_ONLY',
                             expected_total_user_observed=len(records))
             state=stream(page,Mock(),recent_verified=True)
             if mode=='bootstrap' and len(records)>=30:
@@ -1263,6 +1344,73 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(result['daily_unresolved'],1)
         self.assertFalse(result['observed_frontier_saved'])
         self.assertEqual(result['historical_backlog'],1)
+
+    def test_verified_small_bootstrap_keeps_legacy_ambiguity_but_unblocks_daily_new_ids(self):
+        legacy=[card('legacy-text',author='Historical A',body='Stored translated text'),
+                card('legacy-empty',author='Historical B',body='',date='11 months ago')]
+        legacy[1]['body_absence_evidence']='NO_KNOWN_TEXT_NODES'
+        old=self.writer().plan(legacy,evidence(legacy))
+        self.api('POST','reviews',body=[r['row'] for r in old])
+        before=self.saved()
+        live=[card('live-original',author='Historical A',body='Different verified original body'),
+              card('live-empty',author='Historical B',body='',date='a year ago')]
+        live[1]['body_absence_evidence']='NO_KNOWN_TEXT_NODES'
+        result,_,_=self.run_frontier_capture(live,evidence(live),small=True)
+        self.assertEqual(result['status'],'SMALL_FEED_DAILY_READY')
+        self.assertEqual(result['historical_identity_pending'],2)
+        self.assertTrue(result['small_observation_saved'])
+        self.assertEqual(self.saved(),before)
+        journal=self.frontier_journal();saved=journal.small_feed(self.store['id']);self.assertEqual(len(saved['ids']),2);journal.close()
+        result,_,_=self.run_frontier_capture(live,evidence(live),mode='recent',small=True)
+        self.assertEqual(result['status'],'DAILY_COMPLETE')
+        self.assertEqual(result['daily_unresolved'],0)
+        self.assertEqual(result['historical_backlog'],2)
+        self.assertFalse(result['database_writes'])
+        live.append(card('genuine-new',author='New distinct reviewer'))
+        result,_,_=self.run_frontier_capture(live,evidence(live),mode='recent',small=True)
+        self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],1)
+        self.assertTrue(all(r in self.saved() for r in before))
+        journal=self.frontier_journal();head=journal.small_feed(self.store['id']);journal.close()
+        live.append(card('new-unverified',author='New unverified reviewer'))
+        proof=evidence(live);proof.pop(hashlib.sha256(b'new-unverified').hexdigest())
+        result,_,_=self.run_frontier_capture(live,proof,mode='recent',small=True)
+        self.assertEqual(result['daily_unresolved'],1);self.assertNotEqual(result['daily_status'],'COMPLETED')
+        journal=self.frontier_journal();self.assertEqual(journal.small_feed(self.store['id']),head);self.assertIsNone(journal.frontier(self.store['id']));journal.close()
+
+    def test_small_feed_lost_post_reconciles_before_advancing_observation(self):
+        live=[card('small-safe-'+str(i),author='Safe '+str(i)) for i in range(2)]
+        self.run_frontier_capture(live,evidence(live),small=True)
+        journal=self.frontier_journal();before=journal.small_feed(self.store['id']);journal.close()
+        live.append(card('small-lost',author='New lost-response review'))
+        api=self.api
+        def lost(method,table,**kwargs):
+            result=api(method,table,**kwargs)
+            if table=='rpc/append_review_sources':raise OSError('lost response')
+            return result
+        with patch.object(production,'supabase_request',side_effect=lost):
+            with self.assertRaises(OSError):self.run_frontier_capture(live,evidence(live),mode='recent',small=True)
+        journal=self.frontier_journal();self.assertEqual(journal.small_feed(self.store['id']),before);journal.close()
+        rows=self.saved()
+        def get_only(method,table,**kwargs):
+            self.assertEqual(method,'GET');return api(method,table,**kwargs)
+        with patch.object(production,'supabase_request',side_effect=get_only):
+            result,_,_=self.run_frontier_capture(live,evidence(live),mode='recent',small=True,verify_receipts=True)
+        self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['recovered_operations'],1)
+        self.assertEqual(self.saved(),rows)
+
+    def test_bounded_125_full_feed_never_seeds_ordered_frontier_even_with_ui_sort_state(self):
+        records=[card('bounded-full'+str(i),author='Full '+str(i)) for i in range(125)]
+        result,_,_=self.run_frontier_capture(records,evidence(records),small=True,small_ui=True)
+        self.assertEqual(result['status'],'SMALL_FEED_DAILY_READY')
+        self.assertEqual(result['confirmed_new'],125)
+        self.assertFalse(result['observed_frontier_saved']);self.assertFalse(result['boundary_advanced'])
+        journal=self.frontier_journal()
+        self.assertEqual(len(journal.small_feed(self.store['id'])['ids']),125)
+        self.assertIsNone(journal.frontier(self.store['id']));journal.close()
+        rows=self.saved()
+        result,_,_=self.run_frontier_capture(records,evidence(records),mode='recent',small=True,small_ui=True)
+        self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertFalse(result['database_writes'])
+        self.assertEqual(self.saved(),rows)
 
     def test_explicit_bootstrap_then_daily_preserves_unknown_history_and_backlog(self):
         (Path(self.tmp.name)/'SVReviewMaster').mkdir()

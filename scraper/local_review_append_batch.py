@@ -59,7 +59,8 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
             report = probe.run_once(context,store_key=key,auto_total=True,
                 scroll_mode="adaptive",maps_language="en",scale_count_budget=True,
                 stream=stream,stream_recent=mode in {"recent","bootstrap"},deadline=deadline,
-                allow_stream_fallback=not (daily_only or bootstrap),daily_without_frontier=missing_frontier)
+                allow_stream_fallback=not (daily_only or bootstrap),daily_without_frontier=missing_frontier,
+                allow_bounded_full_feed=bootstrap or missing_frontier or writer.small_feed is not None)
             small_complete=report.get('full_feed_daily_verified') is True
             complete = (not small_complete and not bootstrap and report.get("status")=="STREAM_CAPTURE_FINISHED"
                         and report.get("stop_reason")=="EXPECTED_TOTAL_REACHED"
@@ -69,8 +70,17 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
             finished = report.get("status")=="STREAM_CAPTURE_FINISHED"
             bootstrap_ready=(bootstrap and finished and newest and len(writer.observed)==pilot.MIN_OVERLAP
                              and report.get("stop_reason")=="FRONTIER_BOOTSTRAP_HEAD_REACHED")
-            progress = writer.save_progress(newest_verified=newest,complete=complete,
+            unresolved = sum(h not in writer.known for h in writer.observed)
+            prior_small=set((writer.small_feed or {}).get('ids',[]))
+            small_new_unresolved=sum(h not in writer.known and h not in prior_small for h in writer.observed)
+            uncertain=bool(writer.journal.pending_requests(store['id']))
+            legacy_holds={'legacy_identity_ambiguous','legacy_rating_only_date_unverified','legacy_absolute_date_conflict'}
+            small_seed=(bootstrap and all(h in writer.known or writer.held.get(h) in legacy_holds for h in writer.observed))
+            small_ready=(small_complete and finished and not uncertain
+                         and (not small_new_unresolved or (writer.small_feed is None and small_seed)))
+            progress = writer.save_progress(newest_verified=newest and not small_complete,complete=complete,
                                             finished=bootstrap_ready if bootstrap else finished,
+                                            small_feed_save=small_ready,
                                             bounded_stop=report.get("status")=="COLLECTION_TIME_BUDGET")
             if not progress:
                 progress=dict(backfill_pass_kind='RECONCILE' if writer.backfill_previous['reconcile_next'] else 'ADVANCE',
@@ -80,18 +90,19 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                               historical_coverage_unknown=(writer.daily_frontier or {}).get('unknown_history',not complete),
                               observed_frontier_saved=False)
             advanced = False if bootstrap or small_complete else writer.finish(writer.observed,newest_verified=newest and finished,complete=complete)
-            unresolved = sum(h not in writer.known for h in writer.observed)
             prior_head = ((writer.daily_frontier or {}).get('head') if writer.frontier_reached()
                           else (writer.baseline or {}).get('head')) or []
             reached = newest and (writer.frontier_reached() or boundary_reached)
             prefix = writer.observed[:writer.observed.index(prior_head[0])] if reached and prior_head else writer.observed
             daily_unresolved = sum(h not in writer.known for h in prefix)
+            if small_complete:
+                daily_unresolved=small_new_unresolved
             uncertain = bool(writer.journal.pending_requests(store['id']))
             daily_complete = mode=="recent" and finished and (reached or small_complete) and not daily_unresolved and not uncertain
             counts = dict(writer.outcomes)
             status = ("DRY_RUN" if not commit else
                       "DAILY_COMPLETE" if daily_complete else
-                      "SMALL_FEED_DAILY_READY" if bootstrap and small_complete and not unresolved and not uncertain else
+                      "SMALL_FEED_DAILY_READY" if bootstrap and small_ready else
                       "FRONTIER_BOOTSTRAPPED" if bootstrap and progress["observed_frontier_saved"] else
                       "BOOTSTRAP_INCOMPLETE" if bootstrap else
                       "APPEND_CONFIRMED" if finished and not unresolved and (complete or boundary_reached) else
@@ -102,6 +113,8 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                     status="PARTIAL_APPEND_CONFIRMED" if counts.get("inserted",0) else "PARTIAL_NO_READY_ROWS"
             return dict(status=status, observed=len(writer.observed), mode=mode,
                 small_full_feed_verified=small_complete,reason=report.get('reason'),
+                small_observation_saved=bool(commit and small_ready),
+                historical_identity_pending=unresolved if small_complete else None,
                 frontier_bootstrap_status=("FULL_FEED_NO_FRONTIER" if small_complete else "ESTABLISHED" if progress["observed_frontier_saved"] else "VERIFIED_NOT_SAVED" if bootstrap_ready and not commit else "UNVERIFIED_OR_INCOMPLETE") if bootstrap else None,
                 error_details=report.get("error_details"),
                 effective_mode='small_full_feed' if small_complete else mode if bootstrap else report.get("effective_mode",mode),newest_sort_status=report.get("newest_sort_status"),
@@ -155,6 +168,8 @@ def status_for_run(task, result):
                 historical_coverage_unknown=result.get("historical_coverage_unknown",True),
                 frontier_bootstrap_status=result.get("frontier_bootstrap_status"),
                 small_full_feed_verified=result.get('small_full_feed_verified',False),
+                small_observation_saved=result.get('small_observation_saved',False),
+                historical_identity_pending=result.get('historical_identity_pending'),
                 effective_mode=result.get('effective_mode'),
                 observed_frontier_saved=result.get("observed_frontier_saved",False),
                 write_outcome_uncertain=uncertain)
@@ -222,7 +237,10 @@ def select_resume_tasks(registry, previous, mode, backend):
             raise ValueError('RESUME_ACCESS_RESTRICTION_REQUIRES_MANUAL_REVIEW')
         if status=='BASELINE_REQUIRED' and mode not in {'backfill','bootstrap'}:
             continue
-        if status in retry or row.get('database_writes')=='UNKNOWN':
+        small_bootstrap=(mode=='bootstrap' and status=='PARTIAL_NO_READY_ROWS'
+                         and row.get('small_full_feed_verified') is True and row.get('daily_status')=='PARTIAL'
+                         and type(row.get('daily_unresolved')) is int and row['daily_unresolved']>0)
+        if status in retry or small_bootstrap or row.get('database_writes')=='UNKNOWN':
             if task['hold_reason']:raise ValueError('RESUME_STORE_MAPPING_HELD')
             selected.append(task)
             if status!='NOT_ATTEMPTED' or row.get('database_writes')=='UNKNOWN':reconcile.add(sid)

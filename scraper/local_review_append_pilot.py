@@ -80,6 +80,7 @@ class SourceWriter:
                 raise ValueError('SOURCE_BASELINE_INVALID')
             self.baseline = committed_baseline(store['id'], **bases[0]) if bases else None
             self.daily_frontier = self.journal.frontier(store['id'])
+            self.small_feed = self.journal.small_feed(store['id'])
         except BaseException:
             self.journal.close()
             raise
@@ -146,7 +147,7 @@ class SourceWriter:
         frontier=getattr(self,'daily_frontier',None)
         return bool(frontier and observed_frontier_reached(frontier['head'],self.observed))
 
-    def save_progress(self, *, newest_verified=False, complete=False, finished=False, bounded_stop=False):
+    def save_progress(self, *, newest_verified=False, complete=False, finished=False, bounded_stop=False, small_feed_save=False):
         if not self.commit:
             return {}
         frontier=getattr(self,'daily_frontier',None)
@@ -160,6 +161,7 @@ class SourceWriter:
                     (complete or len(self.observed)<=self.backfill_previous['max_observed']))
         self.journal.record_progress(self.store['id'],self.observed,self.known,self.held,
             frontier_generation=(frontier['generation'] if frontier else 0) if advance else None,
+            small_feed_generation=((self.small_feed or {}).get('generation',0)) if small_feed_save else None,
             unknown_history=not complete and (not reached or not frontier or frontier['unknown_history']))
         return dict(backfill_pass_kind='RECONCILE' if self.backfill_previous['reconcile_next'] else 'ADVANCE',
                     deferred_historical=len(self.deferred_seen),
