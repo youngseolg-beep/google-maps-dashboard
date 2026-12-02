@@ -45,6 +45,7 @@ function loadDashboard() {
       classifyMonthlyTrendDate, getMonthlyTrend, matchesKeywordCategory,
       renderKeywordCloud, getKstMonth,
       summarizeCollectionRun, latestStoreCollectionLabel,
+      activeStoreReviews, collectionDashboard, isNewReview,
     };
   `, context, { filename: 'index.html:inline-script' });
   return { app: context.dashboardTest, element: id => elements.get(id) };
@@ -57,6 +58,41 @@ const review = (id, options = {}) => ({
   first_seen_run_id: 8, ...options,
 });
 const ids = reviews => Array.from(reviews, item => item.id);
+
+test('active registry excludes inactive reviews from counts, ratings, trends and NEW inputs', () => {
+  const {app} = loadDashboard();
+  const stores=[{id:'active',country:'Taiwan',store_name:'Taipei A'}];
+  const kept=app.activeStoreReviews([
+    review('a',{store_id:'active'}),review('legacy'),review('inactive',{store_id:'closed'}),
+    review('wrong-country',{country:'Thailand'}),review('unknown',{store_name:'Closed'})],stores);
+  assert.deepEqual(ids(kept),['a','legacy']);
+});
+
+test('targeted daily results merge into whole-store status without changing latest-run NEW identity', () => {
+  const {app} = loadDashboard();
+  const registry=['a','b'].map(id=>({id,store_name:id,country:'Test',is_active:true}));
+  const daily=(id,done=true)=>({store_id:id,store_name:id,country:'Test',ok:done,
+    daily_status:done?'COMPLETED':'PARTIAL',effective_mode:'recent',
+    collection_status:'PARTIAL',historical_backlog:12,historical_coverage_unknown:true});
+  const runs=[{id:10,stores:[daily('a'),daily('b',false)]},
+    {id:11,stores:[{store_id:'a',ok:false,collection_status:'FAILED',collection_reason:'newest_verification_failed'}]},
+    {id:12,stores:[{store_id:'a',collection_status:'NOT_CHECKED'},daily('b')]},
+    {id:13,stores:[{...daily('a',false),effective_mode:'backfill'}]}];
+  const status=app.collectionDashboard(runs,registry);
+  assert.equal(status.id,13);assert.equal(status.overall_run_id,10);
+  assert.equal(app.summarizeCollectionRun(status).dailyCompleted,2);
+  assert.equal(status.legacy_failure_run_id,11);
+  assert.match(app.summarizeCollectionRun(status).label,/legacy/);
+  app.setState({crawlStatus:status});
+  assert.equal(app.isNewReview(review('new',{first_seen_run_id:13})),true);
+  assert.equal(app.isNewReview(review('old',{first_seen_run_id:12})),false);
+  const newer=app.collectionDashboard([...runs,{id:14,stores:[{...daily('b',false),collection_status:'FAILED',write_outcome_uncertain:true}]}],registry);
+  assert.equal(app.summarizeCollectionRun(newer).uncertainWrites,1);
+  assert.equal(app.summarizeCollectionRun(newer).dailyCompleted,1);
+  const noAnchor=app.collectionDashboard([runs[2]],registry);
+  assert.equal(noAnchor.partial_status_history,true);
+  assert.equal(app.summarizeCollectionRun(noAnchor).counts.NOT_CHECKED,1);
+});
 
 test('collection summary separates observation, verified completeness and execution failure', () => {
   const { app } = loadDashboard();
@@ -225,4 +261,28 @@ test('keyword output counts reviews once and uses valid-rated matches for averag
   assert.match(row('operation'), /저평점 -/);
   app.renderKeywordCloud([]);
   assert.match(element('keyword-cloud').innerHTML, /표시할 데이터가 없습니다/);
+});
+
+test('daily completion is independent of historical backlog and exposes operational failures', () => {
+  const { app } = loadDashboard();
+  const stores = [
+    { store_name: 'Daily', ok: true, daily_status: 'COMPLETED', collection_status: 'PARTIAL', historical_backlog: 36, historical_coverage_unknown: true },
+    { store_name: 'Mapping', ok: false, collection_status: 'FAILED', collection_reason: 'MAPPING_HELD' },
+    { store_name: 'Uncertain', ok: false, collection_status: 'FAILED', write_outcome_uncertain: true },
+    { store_name: 'Skipped', ok: null, collection_status: 'NOT_CHECKED' },
+    { store_name: 'Partial', ok: false, collection_status: 'PARTIAL' },
+  ];
+  const run = { total_stores: 5, stores };
+  const summary = app.summarizeCollectionRun(run);
+  assert.equal(summary.dailyCompleted, 1);
+  assert.equal(summary.historicalBacklog, 36);
+  assert.equal(summary.mappingFailed, 1);
+  assert.equal(summary.uncertainWrites, 1);
+  assert.ok(!summary.failedNames.includes('Daily'));
+  assert.match(summary.label, /일일 완료 1/);
+  assert.match(summary.label, /일부 관측 1/);
+  app.setState({ crawlStatus: run });
+  assert.equal(app.latestStoreCollectionLabel('Daily'), '일일 완료 · 과거 보류 36 · 과거 범위 미확인');
+  assert.equal(app.latestStoreCollectionLabel('Mapping'), '매핑 실패');
+  assert.equal(app.latestStoreCollectionLabel('Uncertain'), '저장 결과 미확정');
 });
