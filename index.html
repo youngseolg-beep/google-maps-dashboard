@@ -255,9 +255,6 @@
             .mobile-operation-change { flex:0 0 auto; padding:6px 0; border:0; background:transparent; color:#575148; font-size:12px; font-weight:600; }
             .mobile-operation-stores { margin-top:7px; color:#8A8379; font-size:11px; }
             .mobile-operation-divider { height:1px; margin:13px 0 10px; background:#EEEAE4; }
-            .mobile-operation-status { display:flex; align-items:center; gap:6px; color:#5E5A54; font-size:12px; font-weight:600; }
-            .mobile-operation-status::before { width:6px; height:6px; border-radius:999px; background:#AAA39A; content:""; }
-            .mobile-operation-status.is-problem::before { background:#C98B8B; }
             .mobile-operation-time { margin-top:3px; color:#938C83; font-size:11px; }
             .mobile-operation-metrics { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:12px; }
             .mobile-operation-metrics div { color:#8B847B; font-size:11px; }
@@ -343,7 +340,6 @@
             .header-actions #insights-page-tab { color:#736C63!important; }
             #status-tag { color:#777168!important; }
             #global-summary, #sv-selector, #review-filters, #keyword-stat-panel, #reviews-page aside > div, #review-summary { border-color:#E6E1D9!important; background:#FFF!important; box-shadow:none!important; }
-            #global-crawl-status { color:#5D655D!important; }
             #global-new-low-reviews, #summary-low { color:#A16060!important; }
             .sv-tab { border-color:#E6E1D9!important; background:#FFF!important; color:#5B554D!important; }
             .sv-tab:hover, .store-btn:hover { background:#F7F5F1!important; }
@@ -527,8 +523,6 @@
         <section id="global-summary" class="mb-4 hidden rounded-xl border border-[#E7E4DF] bg-white px-4 py-2.5 sm:px-5">
             <div class="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
                 <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-                    <div><p id="global-crawl-status" class="font-semibold text-[#278A62]">수집 상태 -</p></div>
-                    <div class="hidden h-7 w-px bg-[#E7E4DF] sm:block"></div>
                     <div class="text-[12px]"><span class="text-[#68717D]">최근 실행 기록</span><span id="global-crawled-at" class="ml-1.5 font-medium text-[#1F2329]">-</span></div>
                 </div>
                 <div class="flex items-center gap-2">
@@ -536,7 +530,6 @@
                     <div class="rounded-md bg-[#FDEEEE] px-2 py-1 text-[12px]"><span class="text-[#B83E3E]">신규 저평점</span><strong id="global-new-low-reviews" class="ml-1.5 text-[#B83E3E]">0</strong></div>
                 </div>
             </div>
-            <div id="global-failed-stores" class="mt-3 hidden rounded-lg border border-[#F2D49C] bg-[#FFF7E7] px-3 py-2 text-sm font-medium text-[#91631C]"></div>
         </section>
 
         <section id="sv-selector" class="mb-4 rounded-xl border border-[#E7E4DF] bg-white p-3 sm:px-4">
@@ -1180,7 +1173,6 @@
             document.getElementById('global-summary').classList.remove('hidden');
 
             const crawledAt = crawlStatus?.last_crawled_at;
-            const collection = summarizeCollectionRun(crawlStatus);
 
             document.getElementById('global-crawled-at').innerText = crawledAt || '-';
 
@@ -1194,23 +1186,6 @@
 
             document.getElementById('global-new-reviews').innerText = latestRunReviews.length;
             document.getElementById('global-new-low-reviews').innerText = latestRunLowReviews.length;
-
-            const statusEl = document.getElementById('global-crawl-status');
-            const failedEl = document.getElementById('global-failed-stores');
-
-            if (crawlStatus) {
-                statusEl.innerText = collection.label;
-                statusEl.className = collection.counts.FAILED
-                    ? 'mt-0.5 font-semibold text-[#B83E3E]'
-                    : 'mt-0.5 font-semibold text-[#68717D]';
-                failedEl.classList.toggle('hidden', !collection.failedNames.length);
-                failedEl.innerText = collection.failedNames.length ? `실패 매장: ${collection.failedNames.join(', ')}` : '';
-            } else {
-                statusEl.innerText = '수집 상태 없음';
-                statusEl.className = 'mt-0.5 font-semibold text-[#91631C]';
-                failedEl.classList.remove('hidden');
-                failedEl.innerText = 'crawl_runs 최신 실행 기록을 찾지 못했습니다.';
-            }
 
             renderMobileOperationalSummary();
         }
@@ -1239,7 +1214,6 @@
             }
 
             const crawledAt = crawlStatus?.last_crawled_at || '-';
-            const collection = summarizeCollectionRun(crawlStatus);
             const latestRunId = Number(crawlStatus?.id);
             const latestRunReviews = Number.isFinite(latestRunId)
                 ? allReviews.filter(review => Number(review.first_seen_run_id) === latestRunId)
@@ -1266,7 +1240,6 @@
                         <button type="button" class="${currentSV === '최성환' ? 'is-current' : ''}" onclick="selectMobileSV('최성환')">SV D<span>인도네시아 · 필리핀</span></button>
                     </div>
                     <div class="mobile-operation-divider"></div>
-                    <div class="mobile-operation-status ${collection.counts.FAILED ? 'is-problem' : ''}">${collection.label}</div>
                     <div class="mobile-operation-time">최근 실행 기록 ${escapeHtml(crawledAt)}</div>
                     <div class="mobile-operation-metrics"><div>신규 리뷰<strong>${latestRunReviews.length}</strong></div><div>신규 저평점<strong>${latestRunLowReviews.length}</strong></div></div>
                 </div>
