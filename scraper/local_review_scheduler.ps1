@@ -90,13 +90,16 @@ function Protect-AppendDirectory {
     New-Item -ItemType Directory -Path $AppendRoot -Force | Out-Null
     $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetOwner($sid)
     $acl.SetAccessRuleProtection($true,$false)
     foreach ($identity in @($sid,[System.Security.Principal.SecurityIdentifier]'S-1-5-18')) {
         $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow')
         $acl.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $AppendRoot -AclObject $acl
+    # Persist only the modified DACL. PowerShell Set-Acl can request audit
+    # (SACL) access as well, requiring SeSecurityPrivilege on standard accounts.
+    # Do not change the owner or audit rules; neither is needed for protection.
+    $directory = Get-Item -LiteralPath $AppendRoot
+    $directory.SetAccessControl($acl)
 }
 function Read-AppendConfig {
     $config = Get-Content -LiteralPath $AppendConfig -Raw | ConvertFrom-Json

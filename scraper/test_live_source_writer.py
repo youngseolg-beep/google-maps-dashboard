@@ -116,8 +116,25 @@ if($xml.SelectSingleNode('//t:LogonType',$ns).InnerText -ne 'InteractiveToken'){
 if($xml.SelectSingleNode('//t:MultipleInstancesPolicy',$ns).InnerText -ne 'IgnoreNew'){throw 'overlap'}
 if(([datetime]$xml.SelectSingleNode('//t:StartBoundary',$ns).InnerText).Hour -ne 22){throw 'time'}
 $AppendRoot=Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))
+$identity=[System.Security.Principal.WindowsIdentity]::GetCurrent()
+$principal=New-Object System.Security.Principal.WindowsPrincipal($identity)
+if($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'requires_standard_user_test'}
 Protect-AppendDirectory
 if(-not (Get-Acl -LiteralPath $AppendRoot).AreAccessRulesProtected){throw 'acl'}
+function Assert-PrivateAcl($target) {
+ $actual=Get-Acl -LiteralPath $target
+ $rules=@($actual.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))
+ $expected=@($identity.User.Value,'S-1-5-18')
+ if($rules.Count -ne 2){throw 'acl_rule_count'}
+ foreach($rule in $rules){
+  if($rule.IdentityReference.Value -notin $expected -or $rule.AccessControlType -ne 'Allow' -or
+     $rule.FileSystemRights -ne 'FullControl'){throw 'acl_permissions'}
+ }
+ if(@($rules.IdentityReference.Value|Select-Object -Unique).Count -ne 2){throw 'acl_identities'}
+}
+Assert-PrivateAcl $AppendRoot
+$rules=(Get-Acl -LiteralPath $AppendRoot).GetAccessRules($true,$false,[System.Security.Principal.SecurityIdentifier])
+foreach($rule in $rules){if($rule.InheritanceFlags -ne 'ContainerInherit, ObjectInherit'){throw 'acl_inheritance'}}
 $path=Join-Path $AppendRoot 'fixture.xml'
 try {
  $secret=ConvertTo-SecureString 'synthetic-only' -AsPlainText -Force
@@ -126,6 +143,17 @@ try {
  $recovered=Import-Clixml -LiteralPath $path
  if($recovered.GetNetworkCredential().Password -ne 'synthetic-only'){throw 'roundtrip'}
  if((Get-Content -Raw -LiteralPath $path).Contains('synthetic-only')){throw 'plaintext'}
+ Assert-PrivateAcl $path
+ $before=[System.IO.File]::ReadAllBytes($path)
+ $owner=(Get-Acl -LiteralPath $AppendRoot).Owner
+ # Reapplying folder protection must not rewrite even a synthetic credential.
+ Protect-AppendDirectory
+ Assert-PrivateAcl $AppendRoot
+ Assert-PrivateAcl $path
+ if((Get-Acl -LiteralPath $AppendRoot).Owner -ne $owner){throw 'owner_changed'}
+ if([Convert]::ToBase64String($before) -ne [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path))){throw 'credential_changed'}
+ if((Import-Clixml -LiteralPath $path).GetNetworkCredential().Password -ne 'synthetic-only'){throw 'reapply_dpapi'}
+ 'STANDARD_USER_ACL_PASS'
  'SCHEDULER_XML_AND_DPAPI_PASS'
 } finally {if(Test-Path $path){Remove-Item -LiteralPath $path};Remove-Item -LiteralPath $AppendRoot}
 '''
@@ -133,6 +161,7 @@ try {
         result=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',command],capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('SCHEDULER_XML_AND_DPAPI_PASS',result.stdout)
+        self.assertIn('STANDARD_USER_ACL_PASS',result.stdout)
 
 
     def test_exact_multiple_store_selection_and_status_reporting(self):
