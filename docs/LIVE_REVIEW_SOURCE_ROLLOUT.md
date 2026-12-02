@@ -949,3 +949,72 @@ PC 전원, 같은 Windows 사용자 로그인/desktop session 및 네트워크�
 검증: Windows Python 186개 중 135 통과/51 DB fixture 제외, PowerShell AST 문법,
 09:00 미래 일일 트리거·StartWhenAvailable·IgnoreNew·합성 DPAPI/ACL 검사 및
 git diff --check 통과. 생산 DB 조회/쓰기와 수동 crawl 없이 설정만 검증했다.
+
+## Historical reconciliation / dashboard 배포 준비 (2026-12-02)
+
+`HISTORICAL_RECONCILIATION_2026-12-02.json`은 58개 active 매장 각각의 저장 행 수,
+source ID link 수, link가 있는 distinct review 행 수, 저장된 Maps UI 총계와 해당 run,
+최대 단일 관찰 깊이, unlinked legacy 행 수, backlog 사유, 다음 backfill pass 종류,
+ordered frontier/full-feed set 존재 여부를 대조한 SELECT-only snapshot이다.
+active 리뷰 29,465행과 source links 21,912개를 확인했다. 비활성 Siam/Thailand 2개는
+active 집계에서 제외하지만 기존 데이터는 유지한다. 이 보고서는 review 본문/작성자,
+인증 정보나 source ID 원문을 포함하지 않는다.
+
+Backlog 3,679개의 분류: More 미해결 2,531, legacy identity ambiguous 756,
+rating-only 날짜 미확인 368, body control click 실패 5, More resolution 미확인 19.
+모두 관측된 미해결 source 후보이며 신규 누락 리뷰나 추가 insert 수가 아니다.
+현재 parser/identity/body 규칙을 우회하거나 강제 legacy link/merge/delete하지 않는다.
+행 수가 UI 총계보다 크거나 같은 매장도 있어 행 수 차이만으로 완전성을 주장할 수 없다.
+unknown date가 있는 과거 자료에서 연/월별 미수집 구간을 확정할 근거는 없다.
+
+우선순위는 마지막 UI 총계 대비 최대 관찰 깊이의 차이를 사용한 **조사 순서**다.
+확정 누락 건수 순위가 아니다. Dunnan(6,387/관찰 깊이 30), Sukhumvit(3,958/40),
+Melbourne(3,685/550), SCBD(2,771/30)가 먼저다. 저장된 다른 시점·다른 도구의
+관찰(예: Sukhumvit 2,988건)은 현재 append checkpoint/journal의 ID 증거와 연결되지
+않아 누적 union으로 합산하지 않았다. 현재 관찰 깊이는 전체 과거 수집의 증명이 아니다.
+실제 재개 전 UI 총계와 store identity를 기존 collector가 다시 확인해야 한다.
+
+기존 collector를 그대로 사용한 첫 수동 historical pass 준비:
+
+    $base = @('-B','scraper/local_review_append_batch.py','--target-url','https://fourqytbdjxlpwzgvphy.supabase.co','--mode','backfill','--store-name','Bornga Dunnan Store','--store-seconds','1800','--batch-seconds','2100')
+    python @base --plan-only
+
+보호된 기존 credential 환경/DPAPI 절차를 사용한다. credential을 재등록하지 않는다.
+대상 Dunnan 1개와 identity를 확인한 후, 수동 쓰기 실행을 별도로 승인받은 경우에만:
+
+    $env:SV_REVIEW_PILOT_EXCLUSIVE = '1'
+    python @base --commit
+
+이번 작업에서는 위 commit 실행이나 live 수집을 하지 않았다. 매일 09:00 task는
+그대로 활성화한다. historical pass는 09:00과 겹치지 않는 시간대에 수행한다. 동일
+batch lock이 동시 실행을 거부하므로 겹친 daily task를 무조건 성공으로 해석하면 안 된다.
+4시간 task 제한 안에서 30분 store / 35분 batch를 먼저 검증하고 다음 매장을 선택한다.
+
+중단·미시도 결과는 새 report의 `--resume-from <report> --mode backfill --plan-only`
+계획으로 범위를 확인한다. pending POST는 기존 receipt recovery가 같은 operation을
+대조하고 재생하며 새 키로 우회하지 않는다. 정상 종료한 bounded PARTIAL pass는
+resume selector가 의도적으로 제외하므로 같은 --store-name으로 다음 bounded pass를
+명시한다. 기존 backfill_progress의 ADVANCE/RECONCILE 교대와 source registry로 이미
+처리한 본문/DB 작업을 줄인다. 브라우저는 처음부터 스크롤한다. 위치 직접 재개나 매번
+이전 깊이 이상 도달을 보장하지 않는다. 시간 제한으로 더 깊이 가지 못하면 그 상태를
+그대로 보고하고 daily frontier를 재설정하지 않는다.
+
+대시보드 확인 및 수정:
+- active registry를 기준으로 review store_id를 대조하고, legacy store_id 없는 행은
+  country+store_name 정확 일치만 허용한다. 비활성 두 매장의 리뷰는 화면 집계/필터/
+  rating/trend/NEW 입력에서 제외하지만 DB의 행은 수정하지 않는다.
+- 최신 100개 run에서 전체 active 매장이 시도된 daily run을 기준으로 이후 targeted
+  daily 결과를 매장별 overlay한다. NOT_CHECKED, bootstrap, backfill은 기존 daily 상태를
+  덮어쓰지 않는다. 이후 daily 실패/uncertain write는 그대로 노출한다. 기준 기록이
+  조회 범위에 없으면 전체 실행 기록 미확인을 표시하며 완전성을 주장하지 않는다.
+- 최신 run ID는 별도 유지하여 first_seen_run_id/NEW 동작을 바꾸지 않는다.
+- 실제 SELECT 결과 run 141 + targeted 143은 daily 완료 58, backlog 3,679, uncertain 0.
+  그 사이 별도 legacy run 142는 최신순 검증 실패 58건으로 존재한다. 이 결과를 없애거나
+  daily 성공으로 바꾸지 않고 legacy 실행 실패 경고로 별도 표시한다. GitHub writer는
+  계속 disabled_manually이다.
+
+배포 준비는 개발 브랜치 commit/push까지만 진행한다. main merge/배포와 수동 historical
+실행은 별도 승인 대상으로 남긴다. 단위 검증은 실제 inline JS를 실행하며 country/store/
+period/NEW/LOW/keyword, rating·trend 날짜 처리, inactive 제외, targeted overlay와
+NEW ID 유지, 실패/미시도/uncertain 결과를 포함한다. 실제 DB run 데이터의 VM 대조는
+브라우저 시각 검증 또는 새 수집 실행을 대신하지 않는다.

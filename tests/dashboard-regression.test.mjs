@@ -45,6 +45,7 @@ function loadDashboard() {
       classifyMonthlyTrendDate, getMonthlyTrend, matchesKeywordCategory,
       renderKeywordCloud, getKstMonth,
       summarizeCollectionRun, latestStoreCollectionLabel,
+      activeStoreReviews, collectionDashboard, isNewReview,
     };
   `, context, { filename: 'index.html:inline-script' });
   return { app: context.dashboardTest, element: id => elements.get(id) };
@@ -57,6 +58,41 @@ const review = (id, options = {}) => ({
   first_seen_run_id: 8, ...options,
 });
 const ids = reviews => Array.from(reviews, item => item.id);
+
+test('active registry excludes inactive reviews from counts, ratings, trends and NEW inputs', () => {
+  const {app} = loadDashboard();
+  const stores=[{id:'active',country:'Taiwan',store_name:'Taipei A'}];
+  const kept=app.activeStoreReviews([
+    review('a',{store_id:'active'}),review('legacy'),review('inactive',{store_id:'closed'}),
+    review('wrong-country',{country:'Thailand'}),review('unknown',{store_name:'Closed'})],stores);
+  assert.deepEqual(ids(kept),['a','legacy']);
+});
+
+test('targeted daily results merge into whole-store status without changing latest-run NEW identity', () => {
+  const {app} = loadDashboard();
+  const registry=['a','b'].map(id=>({id,store_name:id,country:'Test',is_active:true}));
+  const daily=(id,done=true)=>({store_id:id,store_name:id,country:'Test',ok:done,
+    daily_status:done?'COMPLETED':'PARTIAL',effective_mode:'recent',
+    collection_status:'PARTIAL',historical_backlog:12,historical_coverage_unknown:true});
+  const runs=[{id:10,stores:[daily('a'),daily('b',false)]},
+    {id:11,stores:[{store_id:'a',ok:false,collection_status:'FAILED',collection_reason:'newest_verification_failed'}]},
+    {id:12,stores:[{store_id:'a',collection_status:'NOT_CHECKED'},daily('b')]},
+    {id:13,stores:[{...daily('a',false),effective_mode:'backfill'}]}];
+  const status=app.collectionDashboard(runs,registry);
+  assert.equal(status.id,13);assert.equal(status.overall_run_id,10);
+  assert.equal(app.summarizeCollectionRun(status).dailyCompleted,2);
+  assert.equal(status.legacy_failure_run_id,11);
+  assert.match(app.summarizeCollectionRun(status).label,/legacy/);
+  app.setState({crawlStatus:status});
+  assert.equal(app.isNewReview(review('new',{first_seen_run_id:13})),true);
+  assert.equal(app.isNewReview(review('old',{first_seen_run_id:12})),false);
+  const newer=app.collectionDashboard([...runs,{id:14,stores:[{...daily('b',false),collection_status:'FAILED',write_outcome_uncertain:true}]}],registry);
+  assert.equal(app.summarizeCollectionRun(newer).uncertainWrites,1);
+  assert.equal(app.summarizeCollectionRun(newer).dailyCompleted,1);
+  const noAnchor=app.collectionDashboard([runs[2]],registry);
+  assert.equal(noAnchor.partial_status_history,true);
+  assert.equal(app.summarizeCollectionRun(noAnchor).counts.NOT_CHECKED,1);
+});
 
 test('collection summary separates observation, verified completeness and execution failure', () => {
   const { app } = loadDashboard();

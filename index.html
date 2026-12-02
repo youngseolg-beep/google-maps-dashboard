@@ -992,6 +992,45 @@
             };
         }
 
+        function activeStoreReviews(reviews, stores) {
+            stores = stores.filter(s => s.is_active !== false);
+            const ids = new Set(stores.map(s => String(s.id)));
+            const names = new Set(stores.map(s => JSON.stringify([s.country, s.store_name])));
+            return reviews.filter(r => r.store_id ? ids.has(String(r.store_id))
+                : names.has(JSON.stringify([r.country, r.store_name])));
+        }
+
+        function collectionDashboard(runs, stores) {
+            const ordered = [...runs].sort((a,b) => Number(b.id)-Number(a.id));
+            if (!ordered.length) return null;
+            const active = stores.filter(s => s.is_active !== false);
+            const match = (row, store) => row.store_id ? row.store_id === store.id
+                : row.store_name === store.store_name && row.country === store.country;
+            const attempted = row => row && storeCollectionStatus(row) !== 'NOT_CHECKED';
+            const daily = row => attempted(row) && typeof row.daily_status === 'string'
+                && row.daily_status !== 'NOT_CHECKED'
+                && !['backfill', 'bootstrap'].includes(row.effective_mode)
+                && !/BOOTSTRAP|SMALL_FEED_DAILY_READY/.test(row.collection_reason || '');
+            const anchor = ordered.find(run => active.length && active.every(store =>
+                daily((run.stores || []).find(row => match(row,store)))));
+            const scope = anchor ? ordered.filter(run => Number(run.id) >= Number(anchor.id)) : ordered;
+            const rows = active.map(store => {
+                for (const run of scope) {
+                    const row = (run.stores || []).find(row => match(row,store));
+                    if (daily(row)) return {...row, status_run_id:run.id};
+                }
+                return {store_id:store.id, store_name:store.store_name, country:store.country,
+                    collection_status:'NOT_CHECKED', daily_status:'NOT_CHECKED'};
+            });
+            const legacyFailure = scope.find(run => (run.stores || []).some(row =>
+                row.ok === false && !row.daily_status));
+            return normalizeCrawlRun({...ordered[0], total_stores:active.length, stores:rows,
+                failed_stores:rows.filter(r => r.collection_status === 'FAILED'),
+                overall_run_id:anchor?.id || null, overall_daily_at:anchor ? getCrawlRunTimestamp(anchor) : null,
+                legacy_failure_run_id:legacyFailure?.id || null,
+                partial_status_history:!anchor});
+        }
+
         const COLLECTION_STATUS_LABELS = Object.freeze({
             VERIFIED: '완전성 검증',
             PARTIAL: '일부 관측',
@@ -1034,23 +1073,26 @@
             const labels = Object.entries(counts).map(([status, count]) =>
                 COLLECTION_STATUS_LABELS[status] + ' ' + (status === 'PARTIAL' ? Math.max(0, count - dailyCompleted) : count));
             if (dailyCompleted) labels.unshift('일일 완료 ' + dailyCompleted);
+            if (run?.overall_run_id) labels.unshift('매장별 최신 일일 결과');
             if (historicalBacklog) labels.push('과거 보류 ' + historicalBacklog);
             if (mappingFailed) labels.push('매핑 실패 ' + mappingFailed);
             if (uncertainWrites) labels.push('저장 결과 미확정 ' + uncertainWrites);
             if (unrecorded) labels.push(`상태 미기록 ${unrecorded}`);
+            if (run?.partial_status_history) labels.push('전체 일일 실행 기록 미확인');
+            if (run?.legacy_failure_run_id) labels.push(`별도 legacy 실행 #${run.legacy_failure_run_id} 실패`);
             return { counts, unrecorded, dailyCompleted, historicalBacklog, mappingFailed, uncertainWrites, failedNames: [...failedNames], label: run ? labels.join(' · ') : '수집 상태 없음' };
         }
 
-        async function loadLatestCrawlRunFromSupabase() {
+        async function loadLatestCrawlRunFromSupabase(stores = []) {
             // first_seen_run_id is linked to crawl_runs.id, so the latest run must
             // be selected by the monotonically increasing bigint id first.
             try {
                 const rows = await fetchSupabaseRows(
                     'crawl_runs',
-                    'select=*&order=id.desc&limit=1'
+                    'select=*&order=id.desc&limit=100'
                 );
 
-                if (rows.length) return normalizeCrawlRun(rows[0]);
+                if (rows.length) return collectionDashboard(rows, stores);
             } catch (error) {
                 console.warn('crawl_runs id 정렬 조회 실패', error);
             }
@@ -1064,7 +1106,7 @@
                         `select=*&order=${column}.desc&limit=1`
                     );
 
-                    if (rows.length) return normalizeCrawlRun(rows[0]);
+                    if (rows.length) return collectionDashboard(rows, stores);
                 } catch (error) {
                     console.warn(`crawl_runs ${column} 정렬 조회 건너뜀`, error);
                 }
@@ -1072,23 +1114,23 @@
 
             const rows = await fetchSupabaseRows('crawl_runs', 'select=*&limit=1000');
             rows.sort((a, b) => Number(b?.id || 0) - Number(a?.id || 0));
-            return normalizeCrawlRun(rows[0] || null);
+            return collectionDashboard(rows, stores);
         }
 
         async function init() {
             const status = document.getElementById('status-tag');
 
             try {
-                const [reviews, stores, latestCrawlRun] = await Promise.all([
+                const stores = await loadStoresFromSupabase();
+                const [reviews, latestCrawlRun] = await Promise.all([
                     loadReviewsFromSupabase(),
-                    loadStoresFromSupabase(),
-                    loadLatestCrawlRunFromSupabase().catch(error => {
+                    loadLatestCrawlRunFromSupabase(stores).catch(error => {
                         console.error('crawl_runs 조회 실패', error);
                         return null;
                     })
                 ]);
 
-                allReviews = reviews;
+                allReviews = activeStoreReviews(reviews, stores);
                 allStores = stores;
                 crawlStatus = latestCrawlRun;
 
