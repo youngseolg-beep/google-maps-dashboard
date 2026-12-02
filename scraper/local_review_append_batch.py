@@ -18,6 +18,7 @@ import local_review_profile_probe as probe
 import local_review_batch as discovery
 import local_review_append_pilot as pilot
 import scraper as production
+from review_incremental_boundary import observed_frontier_prefix, observed_frontier_summary
 
 
 def run_store(context, config, task, commit, run_id, *, mode="recent", recent_limit=100, max_body_batches=4, deadline=None, verify_receipts=False, daily_only=False):
@@ -94,6 +95,11 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                           else (writer.baseline or {}).get('head')) or []
             reached = newest and (writer.frontier_reached() or boundary_reached)
             prefix = writer.observed[:writer.observed.index(prior_head[0])] if reached and prior_head else writer.observed
+            # A reobserved local head may move between sessions. Include every
+            # new ID through its last member, not only IDs before the old anchor.
+            local_prefix=observed_frontier_prefix((writer.daily_frontier or {}).get('head'),writer.observed)
+            if reached and local_prefix is not None:
+                prefix=local_prefix
             daily_unresolved = sum(h not in writer.known for h in prefix)
             if small_complete:
                 daily_unresolved=small_new_unresolved
@@ -128,6 +134,7 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                 backlog_unknown=not (complete or boundary_reached),
                 held_reasons=dict(Counter(writer.held.values())),
                 daily_frontier_reached=reached, daily_status="NOT_CHECKED" if status=='BASELINE_REQUIRED' else "COMPLETED" if daily_complete else "PARTIAL",
+                daily_frontier_overlap=observed_frontier_summary((writer.daily_frontier or {}).get('head'),writer.observed),
                 daily_unresolved=daily_unresolved, **progress,
                 elapsed_scroll_seconds=report.get("elapsed_scroll_seconds"), full_coverage_verified=False)
         finally:
@@ -252,11 +259,15 @@ def select_resume_tasks(registry, previous, mode, backend, *, inactive_stores=()
         small_bootstrap=(mode=='bootstrap' and status=='PARTIAL_NO_READY_ROWS'
                          and row.get('small_full_feed_verified') is True and row.get('daily_status')=='PARTIAL'
                          and type(row.get('daily_unresolved')) is int and row['daily_unresolved']>0)
+        daily_budget_retry=(mode=='recent' and previous.get('capture_mode')=='recent'
+                            and status in {'PARTIAL_NO_READY_ROWS','PARTIAL_APPEND_CONFIRMED'}
+                            and row.get('daily_status')=='PARTIAL'
+                            and row.get('stop_reason')=='COLLECTION_TIME_BUDGET')
         resolved_mapping=(mode=='bootstrap' and status=='MAPPING_HELD' and task['hold_reason'] is None
                           and row.get('reason')=='SHORT_LINK_REQUIRES_VERIFIED_CANONICAL_URL'
                           and row.get('place_pair') is None and sid==probe.VERIFIED_AYUD_SOURCE['id']
                           and task.get('url')==probe.VERIFIED_AYUD_SOURCE['canonical_url'])
-        if status in retry or small_bootstrap or resolved_mapping or row.get('database_writes')=='UNKNOWN':
+        if status in retry or small_bootstrap or daily_budget_retry or resolved_mapping or row.get('database_writes')=='UNKNOWN':
             if task['hold_reason']:raise ValueError('RESUME_STORE_MAPPING_HELD')
             selected.append(task)
             if status!='NOT_ATTEMPTED' or row.get('database_writes')=='UNKNOWN':reconcile.add(sid)

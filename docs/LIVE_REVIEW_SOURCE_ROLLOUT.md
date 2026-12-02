@@ -872,3 +872,59 @@ receipt 확정과 기존 데이터 보존을 확인한다. 변경 없는 리뷰�
 Node DOM fixture는 실제 detail_measure JavaScript를 평가하여 1 -> 3 및 owner/hidden/
 본문/값/자유 텍스트 제외를 확인한다. 오프라인 QA, Python 45파일 문법,
 git diff --check도 통과했다. 생산 insert 성공 여부는 다음 승인된 Ayud bootstrap에서 확인한다.
+
+## Run 141 — Wolter daily 경계 재정렬 (2026-12-02)
+
+원본 `append-20261201T073623Z-e6c72a43.json`은 보존한다. 58개 중 57개는
+DAILY_COMPLETE, Wolter만 PARTIAL_NO_READY_ROWS였다. 최신순은 행동 증거로 검증됐고
+실제 중단 원인은 COLLECTION_TIME_BUDGET: 전체 180.6초, scroll 151.9초, 260개 관측,
+boundary 미도달이다. 원본 report는 관측 ID 순서를 저장하지 않으므로 당시의 정확한
+순열은 복구할 수 없다. 신규 0, pending receipt 0이며 backlog 107개는 run 133/137과
+동일하다: More 미해결 88, legacy identity ambiguous 13, rating-only date 미확인 6.
+run 141의 held 19개는 뒤의 두 분류와 일치한다. 이 수를 신규 리뷰 19개로 해석하지 않는다.
+
+실제 읽기 전용 재현에서는 최신순 검증 뒤 첫 30개가 기존 head 30개와 완전히 같았지만,
+기존 index 7의 ID가 index 0으로 이동했다. 기존 index 0..6은 1..7로 밀렸고 나머지는
+8..29 그대로였다. strict ordered overlap은 이 상태를 거부해 계속 스크롤한다.
+이동의 원인(수정된 리뷰 등)은 확인되지 않았다. 날짜는 16시간 -> 2일 -> ... -> 한 달,
+행동 검증은 unsorted head 교체 + 안정된 30 ID + 10개 date band로 통과했다.
+
+수정은 local observation frontier에 한정한다. 기존 30개 **전부**를 다시 만나야 하며,
+마지막 기존 ID까지의 구간에 끼어든 새 ID도 모두 처리해야 한다. 새 미해결 ID 또는
+pending write가 있으면 frontier 저장/DAILY_COMPLETE를 금지한다. 기존 순서의 경계도
+그대로 작동한다. latest-sort 검증, 같은 실행 내 순서 유지, store-scoped ID, DB의 strict
+committed baseline, body/identity/RPC/recovery 규칙은 변경하지 않는다. 과거 backlog는
+계속 보존하며 전체 역사 수집 완료를 주장하지 않는다. overlap aggregate만 report에 추가한다.
+
+실제 수정 후 `run_once -> SourceWriter.collect_window` 읽기 전용 검증 결과:
+STREAM_CAPTURE_FINISHED / OBSERVED_FRONTIER_REACHED / NEWEST_SORT_BEHAVIOR_VERIFIED,
+30개 관측, 확정 local receipt가 있는 기존 ID 30, 미해결 0, 새 prefix 0, scroll 0.0초.
+추가 body/append/DB 호출은 검사 중 명시적으로 차단했다. production acceptance나
+frontier 갱신을 실행한 것은 아니다. local ordered frontier 53개와 full-feed set 5개는
+전후 같은 digest이며 backlog/production 데이터도 변경하지 않았다. 진단 JSON은 Git 밖의
+`%LOCALAPPDATA%/SVReviewMaster/reports/run141-wolter-readonly-overlap.json` 및
+`run141-wolter-fixed-actual-stream.json`에 보존한다.
+
+단일 매장 production acceptance 준비(기존 보호된 credential 환경/DPAPI 절차 사용):
+
+    $checkpoint141 = Join-Path $env:LOCALAPPDATA 'SVReviewMaster/reports/append-20261201T073623Z-e6c72a43.json'
+    $base = @('-B','scraper/local_review_append_batch.py','--target-url','https://fourqytbdjxlpwzgvphy.supabase.co','--mode','recent','--resume-from',$checkpoint141,'--store-seconds','180','--batch-seconds','600')
+    python @base --plan-only
+
+실제 report를 대상으로 한 선택 검증 결과는 Wolter 1개, receipt preflight 1개, 성공 57개
+제외였다. recent -> recent에서만 시간 예산으로 끝난 PARTIAL 결과를 재선택하며 완료된
+historical backfill은 재실행하지 않는다. parent report를 덮어쓰지 않는다.
+위 plan에 Wolter만 표시되는지 확인하고 **별도 production 실행 승인 후에만**:
+
+    $env:SV_REVIEW_PILOT_EXCLUSIVE = '1'
+    python @base --commit
+
+통과 조건: DAILY_COMPLETE, overlap 30/30, daily_unresolved 0, uncertain writes 없음,
+receipt 확정, historical backlog 보존, 다른 57개 observation 불변. 리뷰 목록이 같으면
+신규 0/원격 리뷰 쓰기 0이 정상이다. 신규 ID는 별도 확정 insert로 구분한다. scheduler는
+계속 disabled이며 전체 58개 재수집은 이 acceptance의 범위에 포함하지 않는다.
+
+합성 검증: Windows Python 186개 중 135 통과/51 DB fixture 전용 건너뜀,
+격리 PostgreSQL/PostgREST 실제 writer 97개 중 92 통과/5 환경별 건너뜀,
+dashboard 9개 통과, offline QA 통과, Python 45파일 문법 및 git diff --check 통과.
+기존 Python 파일의 invalid escape SyntaxWarning 1개는 이번 변경과 무관하다.

@@ -44,6 +44,46 @@ def evidence(records):
 
 
 class WriterPlanning(unittest.TestCase):
+    def test_local_frontier_requires_all_30_ids_and_accounts_for_interleaved_new_ids(self):
+        from review_incremental_boundary import observed_frontier_prefix, observed_frontier_reached, observed_frontier_summary
+        head=[f'{i:064x}' for i in range(30)]
+        # Actual Wolter shape: prior index 7 moves to the front; all 30 survive.
+        moved=[head[7]]+head[:7]+head[8:]
+        self.assertTrue(observed_frontier_reached(head,moved))
+        self.assertEqual(observed_frontier_prefix(head,moved),[])
+        self.assertEqual(observed_frontier_summary(head,moved)['status'],'COMPLETE_REORDERED_OVERLAP')
+        fresh=[f'{i:064x}' for i in range(100,251)]
+        observed=fresh[:100]+moved[:10]+fresh[100:]+moved[10:]
+        self.assertEqual(observed_frontier_prefix(head,observed),fresh)
+        for bad in (moved[:-1],moved+[moved[0]],['x']+moved):
+            self.assertFalse(observed_frontier_reached(head,bad))
+            self.assertIsNone(observed_frontier_prefix(head,bad))
+        self.assertFalse(observed_frontier_reached(head[:29],moved))
+        self.assertFalse(observed_frontier_reached(head,fresh))
+        # Committed DB baselines retain their original strict ordered proof.
+        from review_incremental_boundary import preview_boundary
+        result=preview_boundary('S',dict(store_id='S',head=head,committed=True,newest_verified=True),
+            moved,set(head),newest_verified=True,registry_verified=True,context_verified=True)
+        self.assertNotEqual(result['status'],'INCREMENTAL_BOUNDARY_CANDIDATE')
+
+    def test_daily_budget_resume_excludes_all_completed_stores_and_historical_passes(self):
+        tasks=[];rows=[]
+        for i in range(58):
+            task=dict(store_id=str(uuid4()),name='Store '+str(i),country='Synthetic',pair='fixture',hold_reason=None)
+            tasks.append(task)
+            rows.append(dict(store_id=task['store_id'],store=task['name'],country=task['country'],place_pair='fixture',
+                             status='DAILY_COMPLETE',daily_status='COMPLETED',database_writes=False))
+        rows[-1].update(status='PARTIAL_NO_READY_ROWS',daily_status='PARTIAL',stop_reason='COLLECTION_TIME_BUDGET')
+        report=dict(mode='APPEND',capture_mode='recent',state='FINISHED',backend='fixture',stores=rows)
+        selected,reconcile=batch.select_resume_tasks(tasks,report,'recent','fixture')
+        self.assertEqual(selected,[tasks[-1]])
+        self.assertEqual(reconcile,{tasks[-1]['store_id']})
+        self.assertEqual(batch.select_resume_tasks(tasks,report,'backfill','fixture')[0],[])
+        report['capture_mode']='backfill'
+        self.assertEqual(batch.select_resume_tasks(tasks,report,'recent','fixture')[0],[])
+        report['capture_mode']='recent';rows[-1]['stop_reason']='NO_FURTHER_SCROLL_OR_NEW_IDS'
+        self.assertEqual(batch.select_resume_tasks(tasks,report,'recent','fixture')[0],[])
+
     def planning_writer(self):
         writer=pilot.SourceWriter.__new__(pilot.SourceWriter)
         writer.store=dict(id=str(uuid4()),store_name='Fixture',sv='A',country='Synthetic')
@@ -1405,6 +1445,63 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
     def frontier_journal(self):
         from review_source_attempt_journal import AttemptJournal
         return AttemptJournal(Path(self.tmp.name)/'SVReviewMaster/review-source-requests.sqlite3')
+
+    def test_actual_daily_reordered_head_preserves_backlog_rows_and_other_frontiers(self):
+        records=[card('moved-head'+str(i),author='Old '+str(i)) for i in range(30)]
+        proof=evidence(records);proof.pop(hashlib.sha256(records[0]['source_id'].encode()).hexdigest())
+        self.run_frontier_capture(records,proof)
+        before=self.saved()
+        journal=self.frontier_journal();other=str(uuid4());head=[f'{i:064x}' for i in range(30)]
+        journal.record_progress(other,head,set(head),{},frontier_generation=0,unknown_history=True)
+        other_before=journal.frontier(other);backlog=journal.backlog(self.store['id']);journal.close()
+        moved=[records[7]]+records[:7]+records[8:]
+        result,_,_=self.run_frontier_capture(moved,proof,mode='recent')
+        self.assertEqual(result['status'],'DAILY_COMPLETE')
+        self.assertEqual(result['daily_frontier_overlap']['status'],'COMPLETE_REORDERED_OVERLAP')
+        self.assertEqual(result['daily_unresolved'],0)
+        self.assertFalse(result['database_writes']);self.assertFalse(result['boundary_advanced'])
+        self.assertEqual(self.saved(),before)
+        journal=self.frontier_journal()
+        self.assertEqual(journal.backlog(self.store['id']),backlog)
+        self.assertEqual(journal.frontier(other),other_before)
+        journal.close()
+
+    def test_actual_daily_interleaved_unresolved_id_blocks_frontier_then_replays_once(self):
+        old=[card('interleave-old'+str(i),author='Old '+str(i)) for i in range(30)]
+        self.run_frontier_capture(old,evidence(old))
+        before=self.saved();journal=self.frontier_journal();frontier=journal.frontier(self.store['id']);journal.close()
+        fresh=card('interleaved-new',author='New reviewer')
+        moved=[old[7]]+old[:7]+[fresh]+old[8:]
+        proof=evidence(moved);proof.pop(hashlib.sha256(fresh['source_id'].encode()).hexdigest())
+        result,_,_=self.run_frontier_capture(moved,proof,mode='recent')
+        self.assertEqual(result['daily_unresolved'],1)
+        self.assertEqual(result['daily_frontier_overlap']['new_prefix'],1)
+        self.assertEqual(result['status'],'PARTIAL_NO_READY_ROWS')
+        self.assertFalse(result['observed_frontier_saved'])
+        journal=self.frontier_journal();self.assertEqual(journal.frontier(self.store['id']),frontier);journal.close()
+        self.assertEqual(self.saved(),before)
+        result,_,_=self.run_frontier_capture(moved,evidence(moved),mode='recent')
+        self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],1)
+        self.assertTrue(result['observed_frontier_saved']);self.assertFalse(result['boundary_advanced'])
+        self.assertTrue(all(row in self.saved() for row in before));self.assertEqual(len(self.saved()),31)
+        result,_,_=self.run_frontier_capture(moved,evidence(moved),mode='recent')
+        self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],0)
+        self.assertFalse(result['database_writes'])
+
+    def test_missing_prior_id_or_unverified_sort_preserves_existing_frontier(self):
+        old=[card('missing-head'+str(i),author='Old '+str(i)) for i in range(30)]
+        self.run_frontier_capture(old,evidence(old))
+        journal=self.frontier_journal();before=journal.frontier(self.store['id']);journal.close()
+        writer=pilot.SourceWriter(None,self.store,Path(self.tmp.name)/'SVReviewMaster/review-source-requests.sqlite3',commit=True)
+        try:
+            writer.observed=before['head'][:-1]
+            self.assertFalse(writer.frontier_reached())
+            self.assertFalse(writer.save_progress(newest_verified=True,finished=True)['observed_frontier_saved'])
+            writer.observed=before['head'][7:8]+before['head'][:7]+before['head'][8:]
+            self.assertTrue(writer.frontier_reached())
+            self.assertFalse(writer.save_progress(newest_verified=False,finished=True)['observed_frontier_saved'])
+            self.assertEqual(writer.journal.frontier(self.store['id']),before)
+        finally:writer.journal.close()
 
     def test_small_full_feed_then_daily_is_idempotent_without_short_or_unverified_frontier(self):
         records=[card('small'+str(i),author='Small '+str(i)) for i in range(4)]

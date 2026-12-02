@@ -1,4 +1,4 @@
-"""Read-only incremental boundary preview; never authorizes stopping or writes."""
+"""Local observation continuity and strict committed-boundary preview."""
 import re
 
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -12,13 +12,42 @@ def valid_sequence(values):
             and len(set(values)) == len(values))
 
 
+def observed_frontier_prefix(head, observed):
+    """New IDs through a fully reobserved local head; None means no overlap.
+
+    A Maps review can move within the newest feed between sessions (observed
+    while investigating run 141). Require ALL 30 prior IDs, not one anchor or a known-ID count.
+    Inspect the entire prefix through the last prior ID, including interleaved
+    new IDs. This is local observation continuity, never a committed DB boundary
+    or evidence of newest sorting. Callers must independently verify sorting
+    and resolve every returned ID before accepting/advancing the daily frontier.
+    """
+    if not valid_sequence(head) or len(head)!=MIN_OVERLAP or not valid_sequence(observed):
+        return None
+    prior=set(head)
+    if not prior.issubset(observed):
+        return None
+    end=max(i for i,h in enumerate(observed) if h in prior)+1
+    return [h for h in observed[:end] if h not in prior]
+
+
 def observed_frontier_reached(head, observed):
-    """Ordered observation overlap only; makes no persistence/completeness claim."""
-    if not valid_sequence(head) or len(head)!=MIN_OVERLAP or not valid_sequence(observed) or head[0] not in observed:
-        return False
-    position=observed.index(head[0])
-    return (not set(head).intersection(observed[:position])
-            and observed[position:position+MIN_OVERLAP]==head)
+    return observed_frontier_prefix(head, observed) is not None
+
+
+def observed_frontier_summary(head, observed):
+    """Aggregate overlap diagnostics only; no source IDs or review content."""
+    if not valid_sequence(head) or len(head)!=MIN_OVERLAP or not valid_sequence(observed):
+        return dict(status='INVALID_OR_MISSING_FRONTIER', matched=0, required=MIN_OVERLAP)
+    positions={h:i for i,h in enumerate(observed)}
+    matched=[h for h in head if h in positions]
+    prefix=observed_frontier_prefix(head,observed)
+    ordered=(prefix is not None and observed[positions[head[0]]:positions[head[0]]+MIN_OVERLAP]==head)
+    return dict(status='COMPLETE_ORDERED_OVERLAP' if ordered else
+                'COMPLETE_REORDERED_OVERLAP' if prefix is not None else 'INCOMPLETE_OVERLAP',
+                matched=len(matched),required=MIN_OVERLAP,
+                observed_through=max((positions[h] for h in matched),default=-1)+1,
+                new_prefix=len(prefix) if prefix is not None else None)
 
 
 def preview_boundary(store_id, baseline, observed, known, *, newest_verified=False,

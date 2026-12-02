@@ -19,7 +19,7 @@ import scraper as production
 from review_append_preflight import build_append_preview
 from review_source_attempt_journal import AttemptJournal
 from review_source_identity import valid_hash
-from review_incremental_boundary import preview_boundary, MIN_OVERLAP, observed_frontier_reached
+from review_incremental_boundary import preview_boundary, MIN_OVERLAP, observed_frontier_reached, observed_frontier_prefix
 from review_incremental_baseline import committed_baseline
 from review_source_reconcile import legacy_target
 
@@ -152,8 +152,11 @@ class SourceWriter:
             return {}
         frontier=getattr(self,'daily_frontier',None)
         reached=self.frontier_reached() or self.boundary(self.observed)
+        prefix=observed_frontier_prefix(frontier['head'],self.observed) if frontier else None
+        resolved_prefix=prefix is None or all(h in self.known for h in prefix)
         advance=(finished and newest_verified and len(self.observed)>=MIN_OVERLAP
                  and not self.journal.pending_requests(self.store['id'])
+                 and resolved_prefix
                  and (complete or reached or (frontier is None and self.baseline is None)))
         if self.backfill_active and (finished or bounded_stop) and not self.journal.pending_requests(self.store['id']):
             self.journal.record_backfill_progress(self.store['id'],self.backfill_previous,len(self.observed),
