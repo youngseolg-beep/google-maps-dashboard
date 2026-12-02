@@ -85,6 +85,7 @@ function New-DisabledTaskXml {
 $AppendRoot = Join-Path $DataRoot 'append-automation'
 $AppendConfig = Join-Path $AppendRoot 'settings.json'
 $AppendCredential = Join-Path $AppendRoot 'backend.credential.xml'
+# Keep the registered task's stable name to avoid creating a duplicate writer.
 $AppendTaskName = 'SVReviewMaster-Daily-2200-APPEND'
 function Protect-AppendDirectory {
     New-Item -ItemType Directory -Path $AppendRoot -Force | Out-Null
@@ -111,7 +112,7 @@ function Read-AppendConfig {
 function New-AppendTaskXml {
     if ((Get-TimeZone).Id -ne $Zone) { throw 'WINDOWS_TIMEZONE_NOT_KST' }
     $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $start = (Get-Date).Date.AddHours(22)
+    $start = (Get-Date).Date.AddHours(9)
     if ($start -le (Get-Date)) { $start = $start.AddDays(1) }
     $start = $start.ToString('yyyy-MM-ddTHH:mm:ss')
     $command = Escape-Xml $PowerShell
@@ -131,7 +132,7 @@ function New-AppendTaskXml {
 switch ($Action) {
 
     'AppendPlan' {
-        [ordered]@{ task_name=$AppendTaskName; schedule='22:00 KST daily'; enabled=$false
+        [ordered]@{ task_name=$AppendTaskName; schedule='09:00 KST daily'; enabled=$false
             interactive_user_required=$true; protected_config_present=(Test-Path $AppendConfig)
             dpapi_credential_present=(Test-Path $AppendCredential); database_writes=$false
             journal=(Join-Path $DataRoot 'review-source-requests.sqlite3')

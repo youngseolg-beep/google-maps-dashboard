@@ -928,3 +928,24 @@ receipt 확정, historical backlog 보존, 다른 57개 observation 불변. 리�
 격리 PostgreSQL/PostgREST 실제 writer 97개 중 92 통과/5 환경별 건너뜀,
 dashboard 9개 통과, offline QA 통과, Python 45파일 문법 및 git diff --check 통과.
 기존 Python 파일의 invalid escape SyntaxWarning 1개는 이번 변경과 무관하다.
+
+## 승인된 daily 스케줄 — 09:00 KST (2026-12-02)
+
+사용자 승인에 따라 기존 production task 하나의 일일 트리거를 22:00에서 09:00 KST로
+변경하고 Enabled=true로 확인했다. 중복 생성을 피하기 위해 등록 이름
+`SVReviewMaster-Daily-2200-APPEND`는 유지한다. 이 이름의 2200은 실제 실행 시간이 아니다.
+검증 시 다음 실행은 2026-12-03 09:00 KST, 상태 Ready, StartWhenAvailable=true,
+MultipleInstances=IgnoreNew, InteractiveToken/일반 사용자, 실행 제한 PT4H이다.
+소스의 신규 등록 템플릿도 09:00이며, 신규 설치의 RegisterAppendDisabled 안전 기본값은
+유지한다. 별도의 staging task는 변경하지 않았다. production writer task 수는 정확히 1이다.
+
+기존 task의 action/principal, DPAPI credential XML, settings.json과 SQLite journal은
+전후 동일했다. 기존 58개 active scope 및 수집 엔진·리뷰·frontier는 변경하지 않았다.
+수동 수집은 실행하지 않았다. GitHub workflow ID 275119772 (`scrape.yml`)는 API로
+disabled_manually임을 확인했으며 다시 활성화하거나 workflow 파일을 수정하지 않았다.
+PC 전원, 같은 Windows 사용자 로그인/desktop session 및 네트워크가 필요하다.
+놓친 실행은 StartWhenAvailable 정책에 따라 나중에 실행될 수 있다.
+
+검증: Windows Python 186개 중 135 통과/51 DB fixture 제외, PowerShell AST 문법,
+09:00 미래 일일 트리거·StartWhenAvailable·IgnoreNew·합성 DPAPI/ACL 검사 및
+git diff --check 통과. 생산 DB 조회/쓰기와 수동 crawl 없이 설정만 검증했다.

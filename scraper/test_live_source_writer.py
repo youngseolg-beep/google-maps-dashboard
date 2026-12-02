@@ -94,7 +94,7 @@ class WriterPlanning(unittest.TestCase):
 
 
     @unittest.skipUnless(os.name=='nt' and shutil.which('powershell.exe'),'Windows PowerShell required')
-    def test_scheduler_disabled_2200_xml_and_dpapi_roundtrip(self):
+    def test_scheduler_disabled_0900_xml_and_dpapi_roundtrip(self):
         script=Path(pilot.__file__).with_name('local_review_scheduler.ps1')
         command=r'''
 $ErrorActionPreference='Stop'
@@ -114,7 +114,10 @@ $ns=New-Object System.Xml.XmlNamespaceManager($xml.NameTable);$ns.AddNamespace('
 if($xml.SelectSingleNode('//t:Settings/t:Enabled',$ns).InnerText -ne 'false'){throw 'enabled'}
 if($xml.SelectSingleNode('//t:LogonType',$ns).InnerText -ne 'InteractiveToken'){throw 'user'}
 if($xml.SelectSingleNode('//t:MultipleInstancesPolicy',$ns).InnerText -ne 'IgnoreNew'){throw 'overlap'}
-if(([datetime]$xml.SelectSingleNode('//t:StartBoundary',$ns).InnerText).Hour -ne 22){throw 'time'}
+if($xml.SelectSingleNode('//t:StartWhenAvailable',$ns).InnerText -ne 'true'){throw 'missed_start'}
+$boundary=[datetime]$xml.SelectSingleNode('//t:StartBoundary',$ns).InnerText
+if($boundary.Hour -ne 9 -or $boundary.Minute -ne 0 -or $boundary.Second -ne 0){throw 'time'}
+if($boundary -le (Get-Date)){throw 'past_start'}
 $AppendRoot=Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))
 $identity=[System.Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=New-Object System.Security.Principal.WindowsPrincipal($identity)
