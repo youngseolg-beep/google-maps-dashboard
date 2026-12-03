@@ -1997,6 +1997,13 @@ def coverage_status(count, expected, blocked=False):
 MAX_EXPECTED_COUNT = 10000
 MAX_COUNT_ROUNDS = 5000
 MAX_COUNT_SECONDS = 10800
+RECOVERY_SEED_MAX_SCROLLS = 6
+
+
+def recovery_seed_scroll_allowed(requested, attempts, remaining_seconds, observed, expected):
+    return (requested and attempts < RECOVERY_SEED_MAX_SCROLLS
+            and (remaining_seconds is None or remaining_seconds >= 15)
+            and (expected is None or observed < expected))
 
 
 def scaled_count_budget(total, rounds, seconds, enabled=False):
@@ -2513,11 +2520,11 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         count_round_limit,count_second_limit=fallback_limits
                 state = stream(page, reviews, recent_verified=stream_recent and not fallback_backfill)
                 report['stream'] = state
-                seed_tail = (state.get('seed_recovery_tail') and recovery_seed_scrolls < 2
-                             and (deadline is None or deadline - time.monotonic() >= 15)
-                             and (expected_total is None or len(seen) < expected_total))
+                seed_tail = recovery_seed_scroll_allowed(state.get('seed_recovery_tail'), recovery_seed_scrolls,
+                    None if deadline is None else deadline - time.monotonic(), len(seen), expected_total)
                 if state['boundary_reached'] and seed_tail:
                     recovery_seed_scrolls += 1
+                    report['recovery_seed_scrolls'] = recovery_seed_scrolls
                 elif state['boundary_reached'] and not fallback_backfill:
                     report['stop_reason'] = ('FRONTIER_BOOTSTRAP_HEAD_REACHED' if state.get('boundary_kind')=='bootstrap'
                                              else 'COMMITTED_BOUNDARY_REACHED' if state.get('boundary_kind','committed')=='committed'

@@ -97,6 +97,8 @@ class SourceWriter:
         self.daily_boundary_kind = None
         self.recovery_observation = None
         self.recovery_confirmed = None
+        self.seed_observation = None
+        self.seed_evidence = None
         self.backfill_previous = self.journal.backfill_progress(store['id'])
         self.backfill_deferred = set(self.journal.backlog(store['id'])) if not self.backfill_previous['reconcile_next'] else set()
         self.backfill_active = False
@@ -189,12 +191,37 @@ class SourceWriter:
         self.raw_seen.update(fresh)
         boundary = self.daily_candidates is not None if daily else recent and (
             self.boundary(self.observed) or self.frontier_reached())
+        if daily and boundary:
+            self.capture_recovery_seed(page, reviews, store_key)
         kind = self.daily_boundary_kind if daily else 'committed' if self.boundary(self.observed) else 'observed_with_backlog'
         return dict(observed=len(self.observed), committed=sum(h in self.known for h in self.observed),
                     unresolved=sum(h not in self.known for h in self.observed),
                     boundary_reached=boundary, boundary_kind=kind,
                     seed_recovery_tail=(daily and boundary and len(self.observed) < RECOVERY_WINDOW
                                         and all(h in self.known for h in self.observed)))
+
+    def capture_recovery_seed(self, page, reviews, store_key):
+        observation = self.observed[:RECOVERY_WINDOW]
+        if self.seed_observation == observation:
+            return
+        self.seed_observation = None
+        if len(observation) != RECOVERY_WINDOW or not set(observation).issubset(self.known):
+            return
+        if self.deadline is not None and self.deadline - time.monotonic() < 8:
+            return
+        wanted = set(observation)
+        receipts = self.journal.confirmed_source_links(self.store['id'])
+        matched = {row['source_hash'] for row in self.links if row['source_hash'] in wanted
+                   and (row['source_hash'], row['review_id']) in receipts}
+        self.seed_evidence = dict(ordered_ids=len(observation), confirmed_links=len(matched), stable_reads=0)
+        if matched != wanted or not self.verified_visible_order(page, reviews, store_key, RECOVERY_WINDOW):
+            return
+        self.seed_evidence['stable_reads'] = 1
+        page.wait_for_timeout(1800)
+        probe.check_collection_deadline(self.deadline)
+        if self.verified_visible_order(page, reviews, store_key, RECOVERY_WINDOW):
+            self.seed_evidence['stable_reads'] = 2
+            self.seed_observation = observation
 
     def verified_visible_order(self, page, reviews, store_key, depth):
         if probe.blocked(page):
@@ -295,8 +322,7 @@ class SourceWriter:
                 reconcile_next=not self.backfill_previous['reconcile_next'] and
                     (complete or len(self.observed)<=self.backfill_previous['max_observed']))
         observation = self.observed[:RECOVERY_WINDOW]
-        seed = (daily and advance and len(observation) == RECOVERY_WINDOW
-                and set(observation).issubset(self.known))
+        seed = bool(daily and advance and getattr(self, 'seed_observation', None) == observation)
         # Save verified head evidence, but only queue audited daily candidates
         # in the backlog. Unclassified scan IDs remain in the protected log.
         progress_ids = self.observed if advance or not daily else (prefix or self.partial_candidates or list(self.held))
@@ -310,7 +336,7 @@ class SourceWriter:
                     backfill_max_observed=self.journal.backfill_progress(self.store['id'])['max_observed'],
                     historical_backlog=len(self.journal.backlog(self.store['id'])),
                     historical_coverage_unknown=(self.journal.frontier(self.store['id']) or {}).get('unknown_history',not complete),
-                    observed_frontier_saved=advance)
+                    observed_frontier_saved=advance, secondary_frontier_seeded=seed)
 
     def read_rows(self, table, columns, order):
         rows = []
@@ -456,6 +482,7 @@ class SourceWriter:
                 else:
                     self.known.add(source)
                     self.linked_rows.add(outcome['review_id'])
+                    self.links.append(dict(source_hash=source, review_id=outcome['review_id']))
                     self.held.pop(source, None)
         self.journal.record_progress(self.store['id'],list(self.held),self.known,self.held)
         return dict(status='APPEND_CONFIRMED', held=len(self.held))

@@ -156,6 +156,8 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                 daily_frontier_reached=reached, daily_status="NOT_CHECKED" if status=='BASELINE_REQUIRED' else "COMPLETED" if daily_complete else "PARTIAL",
                 daily_frontier_overlap=observed_frontier_summary((writer.daily_frontier or {}).get('head'),writer.observed),
                 daily_boundary_kind=writer.daily_boundary_kind,
+                secondary_frontier_evidence=writer.seed_evidence,
+                secondary_frontier_scrolls=report.get('recovery_seed_scrolls',0),
                 partial_prefix_candidates=len(writer.partial_candidates) if writer.partial_candidates is not None else None,
                 partial_prefix_unresolved=(sum(h not in writer.known for h in writer.partial_candidates)
                                            if writer.partial_candidates is not None else None),

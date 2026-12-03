@@ -44,6 +44,43 @@ def evidence(records):
 
 
 class WriterPlanning(unittest.TestCase):
+    def test_secondary_seed_can_try_past_two_scrolls_but_respects_limit_and_deadline(self):
+        check = pilot.probe.recovery_seed_scroll_allowed
+        self.assertTrue(check(True, 2, 18, 30, 3963))
+        self.assertTrue(check(True, 5, 15, 30, 3963))
+        self.assertFalse(check(True, 6, 18, 30, 3963))
+        self.assertFalse(check(True, 2, 14.9, 30, 3963))
+        self.assertFalse(check(True, 2, 18, 30, 30))
+        self.assertFalse(check(False, 2, 18, 30, 3963))
+
+    def test_seed_requires_two_stable_reads_and_40_current_receipt_bindings(self):
+        writer = pilot.SourceWriter.__new__(pilot.SourceWriter)
+        writer.deadline = None
+        writer.store = {'id':str(uuid4())}
+        writer.observed = [f'{i:064x}' for i in range(40)]
+        writer.known = set(writer.observed)
+        writer.links = [dict(source_hash=h, review_id=str(uuid4())) for h in writer.observed]
+        writer.journal = Mock()
+        confirmed = {(r['source_hash'],r['review_id']) for r in writer.links}
+        writer.seed_observation = None
+        writer.seed_evidence = None
+        page = Mock()
+        writer.journal.confirmed_source_links.return_value = confirmed - {next(iter(confirmed))}
+        writer.verified_visible_order = Mock(return_value=True)
+        writer.capture_recovery_seed(page, Mock(), 'fixture')
+        self.assertIsNone(writer.seed_observation)
+        self.assertEqual(writer.seed_evidence['confirmed_links'],39)
+        writer.verified_visible_order.assert_not_called()
+        writer.journal.confirmed_source_links.return_value = confirmed
+        writer.verified_visible_order = Mock(side_effect=[True, False])
+        writer.capture_recovery_seed(page, Mock(), 'fixture')
+        self.assertIsNone(writer.seed_observation)
+        self.assertEqual(writer.seed_evidence['stable_reads'],1)
+        writer.verified_visible_order = Mock(side_effect=[True, True])
+        writer.capture_recovery_seed(page, Mock(), 'fixture')
+        self.assertEqual(writer.seed_observation, writer.observed)
+        self.assertEqual(writer.seed_evidence,dict(ordered_ids=40,confirmed_links=40,stable_reads=2))
+
     def test_daily_discovery_reserves_up_to_45_seconds_within_the_existing_deadline(self):
         self.assertEqual(batch.daily_discovery_deadline(280, 100), 235)
         self.assertEqual(batch.daily_discovery_deadline(160, 100), 145)
