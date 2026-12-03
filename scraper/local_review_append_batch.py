@@ -20,8 +20,18 @@ import local_review_append_pilot as pilot
 import scraper as production
 from review_incremental_boundary import observed_frontier_summary
 
+DAILY_VALIDATION_RESERVE_SECONDS = 45
+
+
+def daily_discovery_deadline(deadline, started):
+    if deadline is None:
+        return None
+    reserve = min(DAILY_VALIDATION_RESERVE_SECONDS, max(0, deadline - started) / 4)
+    return deadline - reserve
+
 
 def run_store(context, config, task, commit, run_id, *, mode="recent", recent_limit=100, max_body_batches=4, deadline=None, verify_receipts=False, daily_only=False):
+    started = time.monotonic()
     key = task["key"]
     if key in probe.STORE_CONFIG:
         raise ValueError("BATCH_STORE_KEY_COLLISION")
@@ -45,8 +55,9 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                             historical_backlog=len(writer.journal.backlog(store['id'])),
                             historical_coverage_unknown=(writer.daily_frontier or {}).get('unknown_history',True))
             missing_frontier=daily_only and writer.daily_frontier is None and writer.baseline is None
+            discovery_deadline = daily_discovery_deadline(deadline, started) if daily_only and not missing_frontier else None
             daily_discovery = False
-            def stream(page, reviews, *, recent_verified=None, full_feed_verified=False):
+            def stream(page, reviews, *, recent_verified=None, full_feed_verified=False, partial_append=False):
                 nonlocal daily_discovery
                 incremental = mode in {"recent","bootstrap"} if recent_verified is None else recent_verified
                 if bootstrap and recent_verified is not True and not full_feed_verified:
@@ -57,6 +68,7 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                     return writer.collect_window(page,reviews,key,recent=True)
                 daily_discovery = daily_only and incremental and not missing_frontier
                 state=writer.collect_window(page,reviews,key,recent=incremental, daily=daily_discovery,
+                                            partial_append=partial_append,
                                             head_limit=pilot.MIN_OVERLAP if bootstrap else None)
                 if bootstrap and state["observed"]>=pilot.MIN_OVERLAP:
                     state.update(boundary_reached=True,boundary_kind="bootstrap")
@@ -64,6 +76,7 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
             report = probe.run_once(context,store_key=key,auto_total=True,
                 scroll_mode="adaptive",maps_language="en",scale_count_budget=True,
                 stream=stream,stream_recent=mode in {"recent","bootstrap"},deadline=deadline,
+                stream_discovery_deadline=discovery_deadline,
                 allow_stream_fallback=not (daily_only or bootstrap),daily_without_frontier=missing_frontier,
                 allow_bounded_full_feed=bootstrap or missing_frontier or writer.small_feed is not None)
             small_complete=report.get('full_feed_daily_verified') is True
@@ -97,7 +110,8 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                               historical_backlog=len(writer.journal.backlog(store['id'])),
                               historical_coverage_unknown=(writer.daily_frontier or {}).get('unknown_history',not complete),
                               observed_frontier_saved=False)
-            advanced = False if bootstrap or small_complete else writer.finish(writer.observed,newest_verified=newest and finished,complete=complete)
+            advanced = False if bootstrap or small_complete or writer.partial_candidates is not None else writer.finish(
+                writer.observed,newest_verified=newest and finished,complete=complete)
             reached = newest and (writer.frontier_reached() or boundary_reached)
             if daily_discovery:
                 prefix = writer.daily_candidates
@@ -142,6 +156,9 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                 daily_frontier_reached=reached, daily_status="NOT_CHECKED" if status=='BASELINE_REQUIRED' else "COMPLETED" if daily_complete else "PARTIAL",
                 daily_frontier_overlap=observed_frontier_summary((writer.daily_frontier or {}).get('head'),writer.observed),
                 daily_boundary_kind=writer.daily_boundary_kind,
+                partial_prefix_candidates=len(writer.partial_candidates) if writer.partial_candidates is not None else None,
+                partial_prefix_unresolved=(sum(h not in writer.known for h in writer.partial_candidates)
+                                           if writer.partial_candidates is not None else None),
                 daily_unresolved=daily_unresolved, **progress,
                 elapsed_scroll_seconds=report.get("elapsed_scroll_seconds"), full_coverage_verified=False)
         finally:
@@ -269,7 +286,7 @@ def select_resume_tasks(registry, previous, mode, backend, *, inactive_stores=()
         daily_budget_retry=(mode=='recent' and previous.get('capture_mode')=='recent'
                             and status in {'PARTIAL_NO_READY_ROWS','PARTIAL_APPEND_CONFIRMED'}
                             and row.get('daily_status')=='PARTIAL'
-                            and row.get('stop_reason')=='COLLECTION_TIME_BUDGET')
+                            and row.get('stop_reason') in {'COLLECTION_TIME_BUDGET','DAILY_DISCOVERY_BUDGET'})
         resolved_mapping=(mode=='bootstrap' and status=='MAPPING_HELD' and task['hold_reason'] is None
                           and row.get('reason')=='SHORT_LINK_REQUIRES_VERIFIED_CANONICAL_URL'
                           and row.get('place_pair') is None and sid==probe.VERIFIED_AYUD_SOURCE['id']

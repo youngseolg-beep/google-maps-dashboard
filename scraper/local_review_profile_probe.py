@@ -2033,7 +2033,7 @@ def maps_language_url(url, language):
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(query), p.fragment))
 
 
-def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False, allow_bounded_full_feed=True):
+def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False, allow_bounded_full_feed=True, stream_discovery_deadline=None):
     report = {"status": "NOT_STARTED", "phase": "select_startup_tab",
               "overview_selected": False,
               "reviews_selected": False, "initial_unique": 0,
@@ -2524,6 +2524,10 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                                              else 'RECOVERY_FRONTIER_REACHED' if state.get('boundary_kind')=='recovered'
                                              else 'OBSERVED_FRONTIER_REACHED')
                     break
+                elif (stream_discovery_deadline is not None and not fallback_backfill
+                      and time.monotonic() >= stream_discovery_deadline):
+                    report['stop_reason'] = 'DAILY_DISCOVERY_BUDGET'
+                    break
             if recent_limit is not None and len(seen) >= min(expected_total, recent_limit):
                 report["stop_reason"] = "RECENT_WINDOW_REACHED"
                 break
@@ -2618,6 +2622,8 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         event["passive_wait_used"] = True
                         stall_before = len(seen)
                         for _ in range(15):
+                            if stream_discovery_deadline is not None and not small_feed and time.monotonic() >= stream_discovery_deadline:
+                                break
                             if count_budget_status(i, time.monotonic()-scroll_started,
                                                    count_round_limit, count_second_limit):
                                 break
@@ -2696,7 +2702,13 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         report['status']='NEWEST_SORT_BEHAVIOR_LOST'
                         return report
             # Flush the final visible batch even when the last wheel reaches a cap.
-            report['stream'] = stream(page, reviews, recent_verified=stream_recent and newest_sort_verified(report.get('newest_sort_status')))
+            verified = stream_recent and newest_sort_verified(report.get('newest_sort_status'))
+            partial = (verified and stream_discovery_deadline is not None and not fallback_backfill
+                       and not report.get('stream', {}).get('boundary_reached')
+                       and report['stop_reason'] in {'DAILY_DISCOVERY_BUDGET', 'TIME_BUDGET_REACHED',
+                                                    'ROUND_LIMIT', 'NO_FURTHER_SCROLL_OR_NEW_IDS'})
+            options = {'partial_append': True} if partial else {}
+            report['stream'] = stream(page, reviews, recent_verified=verified, **options)
             report['status'] = 'STREAM_CAPTURE_FINISHED'
             return report
         if window_sink is not None:

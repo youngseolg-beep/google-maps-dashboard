@@ -44,6 +44,11 @@ def evidence(records):
 
 
 class WriterPlanning(unittest.TestCase):
+    def test_daily_discovery_reserves_up_to_45_seconds_within_the_existing_deadline(self):
+        self.assertEqual(batch.daily_discovery_deadline(280, 100), 235)
+        self.assertEqual(batch.daily_discovery_deadline(160, 100), 145)
+        self.assertIsNone(batch.daily_discovery_deadline(None, 100))
+
     def test_recovery_requires_confirmed_contiguous_tail_after_surviving_primary(self):
         from review_incremental_boundary import recovery_frontier_prefix
         prior = [f'{i:064x}' for i in range(40)]
@@ -103,6 +108,8 @@ class WriterPlanning(unittest.TestCase):
         selected,reconcile=batch.select_resume_tasks(tasks,report,'recent','fixture')
         self.assertEqual(selected,[tasks[-1]])
         self.assertEqual(reconcile,{tasks[-1]['store_id']})
+        rows[-1]['stop_reason']='DAILY_DISCOVERY_BUDGET'
+        self.assertEqual(batch.select_resume_tasks(tasks,report,'recent','fixture')[0],[tasks[-1]])
         self.assertEqual(batch.select_resume_tasks(tasks,report,'backfill','fixture')[0],[])
         report['capture_mode']='backfill'
         self.assertEqual(batch.select_resume_tasks(tasks,report,'recent','fixture')[0],[])
@@ -906,7 +913,7 @@ class StorageTests(unittest.TestCase):
         self.patch=patch.object(production,'supabase_request',side_effect=self.api)
         self.patch.start()
         self.addCleanup(self.patch.stop)
-        self.history_patch=patch.object(pilot,'history_snapshot',side_effect=lambda config,store:{
+        self.history_patch=patch.object(pilot,'history_snapshot',side_effect=lambda config,store,**kwargs:{
             row['review_key']:pilot.probe.normalize_history_row(row) for row in self.api('GET','reviews',query={'store_id':'eq.'+store['id']})})
         self.history_patch.start()
         self.addCleanup(self.history_patch.stop)
@@ -1453,7 +1460,7 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
 
 
     def run_frontier_capture(self,records,proof,*,mode='bootstrap',verified=True,stop=None,verify_receipts=False,
-                             small=False,small_ui=False,discovery=None,run_id=None):
+                             small=False,small_ui=False,discovery=None,run_id=None,partial=False):
         (Path(self.tmp.name)/'SVReviewMaster').mkdir(exist_ok=True)
         task=dict(key='frontier-fixture',store_id=self.store['id'],name=self.store['store_name'],
                   country='Synthetic',pair='fixture',url='https://www.google.com/maps/place/fixture')
@@ -1478,12 +1485,20 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
                 return dict(status='STREAM_CAPTURE_FINISHED',stop_reason='SMALL_FULL_FEED_VERIFIED',
                             full_feed_daily_verified=True,newest_sort_status='NEWEST_SORT_UI_VERIFIED' if small_ui else 'NEWEST_SORT_ACTION_OBSERVED_ONLY',
                             expected_total_user_observed=len(records))
-            for partial in discovery or []:
-                page.locator.return_value.evaluate_all.return_value = partial
+            for snapshot in discovery or []:
+                page.locator.return_value.evaluate_all.return_value = snapshot
                 self.assertFalse(stream(page,Mock(),recent_verified=True)['boundary_reached'])
                 self.assertEqual(selected, [])
             page.locator.return_value.evaluate_all.return_value=[r['source_id'] for r in records]
             state=stream(page,Mock(),recent_verified=True)
+            if partial:
+                self.assertFalse(state['boundary_reached'])
+                self.assertEqual(selected, [])
+                self.assertIsNotNone(kwargs['stream_discovery_deadline'])
+                flushed=stream(page,Mock(),recent_verified=True,partial_append=True)
+                self.assertFalse(flushed['boundary_reached'])
+                return dict(status='STREAM_CAPTURE_FINISHED',stop_reason='DAILY_DISCOVERY_BUDGET',
+                            newest_sort_status='NEWEST_SORT_BEHAVIOR_VERIFIED',expected_total_user_observed=2557)
             if mode=='bootstrap' and len(records)>=30:
                 self.assertEqual(state['observed'],30)
                 self.assertTrue(state['boundary_reached'])
@@ -1508,12 +1523,88 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
              patch.object(pilot.probe,'audit_loaded_fields',side_effect=fields), \
              patch.object(pilot.probe,'audit_body_sample',side_effect=audit):
             result=batch.run_store(Mock(),None,task,True,run_id,mode=mode,daily_only=mode=='recent',
-                                   verify_receipts=verify_receipts)
+                                   verify_receipts=verify_receipts,
+                                   deadline=pilot.time.monotonic()+180 if partial else None)
         return result,selected,browser.call_count
 
     def frontier_journal(self):
         from review_source_attempt_journal import AttemptJournal
         return AttemptJournal(Path(self.tmp.name)/'SVReviewMaster/review-source-requests.sqlite3')
+
+    def test_run_148_shape_without_secondary_allows_bounded_partial_appends(self):
+        old = [card(f'run148-old-{i}', author=f'Original author {i}') for i in range(30)]
+        self.run_frontier_capture(old, evidence(old))
+        journal = self.frontier_journal()
+        prior = journal.frontier(self.store['id'])
+        self.assertIsNone(journal.frontier_observation(self.store['id'], prior['generation']))
+        history = card('run148-legacy', author='Historical candidate')
+        history_hash = production.hash_google_source_review_id(self.store['id'], history['source_id'])
+        journal.record_progress(self.store['id'], [history_hash], set(), {history_hash:'legacy_identity_ambiguous'})
+        journal.close()
+        fresh = card('run148-new', author='Verified fresh reviewer')
+        unresolved = card('run148-held', author='Held reviewer')
+        already_saved = [card(f'run147-saved-{i}', author=f'Already saved reviewer {i}') for i in range(4)]
+        writer = self.writer()
+        writer.append(already_saved, evidence(already_saved))
+        old_tail = [card(f'run148-tail-{i}', author=f'Older reviewer {i}') for i in range(234)]
+        live = [fresh, unresolved, history] + already_saved + old[:7] + old[8:] + old_tail
+        self.assertEqual(len(live), 270)
+        proof = evidence(live)
+        proof.pop(hashlib.sha256(unresolved['source_id'].encode()).hexdigest())
+        result,audited,_ = self.run_frontier_capture(live, proof, mode='recent',partial=True)
+        self.assertEqual(len(audited), 2)
+        self.assertIn(fresh['source_id'], audited)
+        self.assertIn(unresolved['source_id'], audited)
+        self.assertNotIn(history['source_id'], audited)
+        self.assertTrue(all(identity in {r['source_id'] for r in live[:30]} for identity in audited))
+        self.assertEqual(result['confirmed_new'], 1)
+        self.assertEqual(result['daily_frontier_overlap']['matched'], 29)
+        self.assertEqual(result['daily_frontier_overlap']['observed_through'], 36)
+        self.assertEqual(result['partial_prefix_unresolved'], 1)
+        self.assertEqual(result['status'], 'PARTIAL_APPEND_CONFIRMED')
+        self.assertEqual(result['daily_status'], 'PARTIAL')
+        self.assertIsNone(result['daily_unresolved'])
+        self.assertFalse(result['observed_frontier_saved']); self.assertFalse(result['boundary_advanced'])
+        journal = self.frontier_journal()
+        self.assertEqual(journal.frontier(self.store['id']), prior)
+        self.assertEqual(journal.backlog(self.store['id'])[history_hash], 'legacy_identity_ambiguous')
+        journal.close()
+        result,audited,_ = self.run_frontier_capture(live, proof, mode='recent', partial=True)
+        self.assertEqual(audited, [])
+        self.assertEqual(result['confirmed_new'], 0)
+        self.assertFalse(result['observed_frontier_saved'])
+        self.assertEqual(len(self.saved()),35)
+
+    def test_partial_append_lost_post_reconciles_without_duplicate_or_frontier_advance(self):
+        old = [card(f'partial-old-{i}', author=f'Prior reviewer {i}') for i in range(31)]
+        self.run_frontier_capture(old[:30], evidence(old[:30]))
+        journal = self.frontier_journal(); prior = journal.frontier(self.store['id']); journal.close()
+        fresh = card('partial-lost-response', author='New reviewer')
+        live = [fresh]+old[:7]+old[8:]
+        api = production.supabase_request
+        def interrupted(method, table, **kwargs):
+            result = api(method, table, **kwargs)
+            if method == 'POST':
+                raise OSError('synthetic lost response')
+            return result
+        with patch.object(production, 'supabase_request', side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.run_frontier_capture(live, evidence(live), mode='recent', partial=True)
+        journal = self.frontier_journal()
+        self.assertEqual(journal.frontier(self.store['id']), prior)
+        self.assertEqual(len(journal.pending_requests(self.store['id'])), 1)
+        journal.close()
+        saved = self.saved()
+        self.assertEqual(len(saved), 31)
+        def get_only(method, table, **kwargs):
+            self.assertEqual(method, 'GET')
+            return api(method, table, **kwargs)
+        with patch.object(production,'supabase_request',side_effect=get_only):
+            result,_,_ = self.run_frontier_capture(live, evidence(live), mode='recent', partial=True, verify_receipts=True)
+        self.assertEqual(result['recovered_operations'],1)
+        self.assertEqual(result['confirmed_new'],0)
+        self.assertFalse(result['observed_frontier_saved'])
+        self.assertEqual(self.saved(),saved)
 
     def seed_recovery_window(self):
         old = [card(f'recovery-old-{i}', author=f'Recovery reviewer {i}') for i in range(40)]

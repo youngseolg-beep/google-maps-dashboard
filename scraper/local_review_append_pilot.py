@@ -24,6 +24,9 @@ from review_incremental_boundary import (preview_boundary, MIN_OVERLAP, RECOVERY
 from review_incremental_baseline import committed_baseline
 from review_source_reconcile import legacy_target
 
+PARTIAL_AUDIT_BATCH = 5
+PARTIAL_WRITE_RESERVE = 8
+
 
 def acceptance_rejection(raw, evidence):
     """One primary reason per held source; order is deliberate and stable."""
@@ -90,6 +93,7 @@ class SourceWriter:
         self.raw_seen = set()
         self.previous_order = []
         self.daily_candidates = None
+        self.partial_candidates = None
         self.daily_boundary_kind = None
         self.recovery_observation = None
         self.recovery_confirmed = None
@@ -98,7 +102,10 @@ class SourceWriter:
         self.backfill_active = False
         self.deferred_seen = set()
 
-    def collect_window(self, page, reviews, store_key, *, recent, head_limit=None, daily=False):
+    def collect_window(self, page, reviews, store_key, *, recent, head_limit=None, daily=False,
+                       partial_append=False):
+        if partial_append and not (daily and recent):
+            raise ValueError('PARTIAL_APPEND_REQUIRES_VERIFIED_DAILY_WINDOW')
         probe.check_collection_deadline(self.deadline)
         ids = page.locator('.jftiEf').evaluate_all(
             "cards => cards.map(c => c.getAttribute('data-review-id'))")
@@ -120,10 +127,13 @@ class SourceWriter:
         if daily:
             self.observed = [production.hash_google_source_review_id(self.store['id'], identity) for identity in ids]
             self.daily_candidates = self.find_daily_boundary(page, reviews, store_key)
-            self.checkpoint_daily('VERIFYING_CANDIDATES' if self.daily_candidates is not None else 'DISCOVERING_BOUNDARY')
-            if self.daily_candidates is None:
+            if self.daily_candidates is None and partial_append:
+                self.partial_candidates = self.verified_partial_prefix(page, reviews, store_key)
+            candidates = self.daily_candidates if self.daily_candidates is not None else self.partial_candidates
+            self.checkpoint_daily('VERIFYING_CANDIDATES' if candidates is not None else 'DISCOVERING_BOUNDARY')
+            if candidates is None:
                 return dict(observed=len(ids), boundary_reached=False)
-            scope = set(self.daily_candidates)
+            scope = set(candidates)
         else:
             for identity in fresh:
                 self.observed.append(production.hash_google_source_review_id(self.store['id'], identity))
@@ -142,22 +152,40 @@ class SourceWriter:
                 self.deferred_seen.add(source)
                 continue
             pending.append(identity)
-        for offset in range(0,len(pending),250):
-            chosen = set(pending[offset:offset+250])
+        partial = self.partial_candidates is not None
+        batch_size = PARTIAL_AUDIT_BATCH if partial else 250
+        for offset in range(0,len(pending),batch_size):
+            if partial and self.deadline is not None and self.deadline - time.monotonic() <= PARTIAL_WRITE_RESERVE:
+                break
+            chosen = set(pending[offset:offset+batch_size])
             _, before = probe.audit_loaded_fields(page,len(chosen),include_records=True,selected_ids=chosen)
             evidence = {}
+            audit_deadline = time.monotonic() + probe.COUNT_BODY_SECONDS
+            if self.deadline is not None:
+                audit_deadline = min(audit_deadline, self.deadline - (PARTIAL_WRITE_RESERVE if partial else 0))
             audit = probe.audit_body_sample(page,store_key,reviews,limit=len(chosen),
-                deadline=min(time.monotonic()+probe.COUNT_BODY_SECONDS,self.deadline) if self.deadline is not None
-                         else time.monotonic()+probe.COUNT_BODY_SECONDS,evidence_sink=evidence,selected_ids=chosen)
+                deadline=audit_deadline,evidence_sink=evidence,selected_ids=chosen)
             if audit['context_lost'] or audit['identity_mismatch']:
+                if partial and probe.blocked(page):
+                    raise ValueError('ACCESS_RESTRICTED_STOPPED')
                 raise ValueError('STREAM_CONTEXT_LOST')
             _, after = probe.audit_loaded_fields(page,len(chosen),include_records=True,selected_ids=chosen)
             original_meta = {r['source_id']:(r['author'],r['rating'],r['date_label']) for r in before}
             actual_meta = {r['source_id']:(r['author'],r['rating'],r['date_label']) for r in after}
             if set(original_meta) != chosen or original_meta != actual_meta:
                 raise ValueError('STREAM_METADATA_CHANGED')
+            if partial and not self.verified_visible_order(page, reviews, store_key, MIN_OVERLAP):
+                raise ValueError('PARTIAL_PREFIX_CHANGED')
+            if partial and audit.get('time_budget_reached'):
+                # An unprocessed card has no failed audit. Keep it unresolved
+                # while still committing evidence verified earlier in this chunk.
+                after = [row for row in after if hashlib.sha256(row['source_id'].encode()).hexdigest() in evidence]
+                if not after:
+                    break
             probe.check_collection_deadline(self.deadline)
             self.append(after,evidence)
+            if partial and audit.get('time_budget_reached'):
+                break
         self.raw_seen.update(fresh)
         boundary = self.daily_candidates is not None if daily else recent and (
             self.boundary(self.observed) or self.frontier_reached())
@@ -167,6 +195,28 @@ class SourceWriter:
                     boundary_reached=boundary, boundary_kind=kind,
                     seed_recovery_tail=(daily and boundary and len(self.observed) < RECOVERY_WINDOW
                                         and all(h in self.known for h in self.observed)))
+
+    def verified_visible_order(self, page, reviews, store_key, depth):
+        if probe.blocked(page):
+            raise ValueError('ACCESS_RESTRICTED_STOPPED')
+        if not probe.same_place(page.url, store_key) or not probe.selected(reviews):
+            raise ValueError('STREAM_CONTEXT_LOST')
+        sample, labels = probe.ordered_date_sample(page, limit=depth)
+        expected = [hashlib.sha256(identity.encode()).hexdigest() for identity in self.previous_order[:depth]]
+        return (len(expected) == len(labels) == depth and sample == expected
+                and probe.displayed_age_evidence(labels)['displayed_order_consistent'])
+
+    def verified_partial_prefix(self, page, reviews, store_key):
+        if len(self.observed) < MIN_OVERLAP or not self.verified_visible_order(page, reviews, store_key, MIN_OVERLAP):
+            return None
+        page.wait_for_timeout(1800)
+        probe.check_collection_deadline(self.deadline)
+        if not self.verified_visible_order(page, reviews, store_key, MIN_OVERLAP):
+            return None
+        head = (self.daily_frontier or self.baseline or {}).get('head', [])
+        historical = set(self.journal.backlog(self.store['id']))
+        excluded = self.known | set(head) | historical
+        return [h for h in self.observed[:MIN_OVERLAP] if h not in excluded]
 
     def find_daily_boundary(self, page, reviews, store_key):
         prefix = self.frontier_prefix()
@@ -197,16 +247,10 @@ class SourceWriter:
             probe.check_collection_deadline(self.deadline)
             current = page.locator('.jftiEf').evaluate_all(
                 "cards => cards.map(c => c.getAttribute('data-review-id'))")
-            if probe.blocked(page):
-                raise ValueError('ACCESS_RESTRICTED_STOPPED')
-            if not probe.same_place(page.url, store_key) or not probe.selected(reviews):
-                raise ValueError('STREAM_CONTEXT_LOST')
             if current != self.previous_order:
                 return None
             tail_end = self.observed.index(self.recovery_observation[-1]) + 1
-            sample, labels = probe.ordered_date_sample(page, limit=tail_end)
-            expected = [hashlib.sha256(identity.encode()).hexdigest() for identity in current[:tail_end]]
-            if sample != expected or not probe.displayed_age_evidence(labels)['displayed_order_consistent']:
+            if not self.verified_visible_order(page, reviews, store_key, tail_end):
                 return None
         self.daily_boundary_kind = 'recovered'
         return prefix
@@ -217,13 +261,14 @@ class SourceWriter:
         head = (self.daily_frontier or {}).get('head', [])
         positions = {h: i + 1 for i, h in enumerate(self.observed)}
         backlog = self.journal.backlog(self.store['id'])
-        scope = set(self.daily_candidates or [])
+        scope = set(self.daily_candidates or self.partial_candidates or [])
         self.journal.save_frontier_checkpoint(self.store['id'], self.run_id, dict(
             status=status, prior_generation=(self.daily_frontier or {}).get('generation'),
-            boundary_kind=self.daily_boundary_kind, missing_frontier_hashes=[h for h in head if h not in positions],
+            boundary_kind=self.daily_boundary_kind, partial_prefix_hashes=self.partial_candidates,
+            missing_frontier_hashes=[h for h in head if h not in positions],
             ordered_observed_hashes=self.observed, overlap_positions=[positions.get(h) for h in head],
             unresolved_reasons={h:self.held.get(h) or backlog.get(h) or (
-                'outside_daily_boundary' if self.daily_candidates is not None and h not in scope
+                'outside_daily_boundary' if (self.daily_candidates is not None or self.partial_candidates is not None) and h not in scope
                 else 'capture_unresolved') for h in self.observed if h not in self.known}))
 
     def frontier_prefix(self):
@@ -254,7 +299,7 @@ class SourceWriter:
                 and set(observation).issubset(self.known))
         # Save verified head evidence, but only queue audited daily candidates
         # in the backlog. Unclassified scan IDs remain in the protected log.
-        progress_ids = self.observed if advance or not daily else (prefix or list(self.held))
+        progress_ids = self.observed if advance or not daily else (prefix or self.partial_candidates or list(self.held))
         self.journal.record_progress(self.store['id'],progress_ids,self.known,self.held,
             frontier_generation=(frontier['generation'] if frontier else 0) if advance else None,
             frontier_observation=observation if seed else None,
