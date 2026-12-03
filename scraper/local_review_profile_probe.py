@@ -533,7 +533,16 @@ for (const el of dateNodes) {
     if (relative.test(value) || absolute.test(value)) dates.add(value);
 }
 
-    return {dates, dedicated, isMetadata, edited, relative};
+const visibleDedicated = dedicated.filter(el => el.getClientRects().length);
+const editMarker = el => [txt(el), el.getAttribute('title') || '', el.getAttribute('aria-label') || '']
+    .some(value => edited.test(value));
+const standaloneEditMarker = /^(?:edited|updated|수정(?:됨|일)?)$/i;
+const publicationLabelVerified = dates.size === 1 &&
+    visibleDedicated.some(el => dates.has(cleanDate(txt(el)))) &&
+    !visibleDedicated.some(editMarker) &&
+    !dateNodes.some(el => isMetadata(el) && el.getClientRects().length && standaloneEditMarker.test(txt(el)));
+
+    return {dates, dedicated, isMetadata, edited, relative, publicationLabelVerified};
 }"""
 
 
@@ -956,7 +965,7 @@ def audit_loaded_fields(page, observed_unique, *, include_records=False, expecte
             if (txt(card.querySelector('.d4r55'))) out.author_present++;
             // Only inspect compact metadata outside body, author, owner
             // response and action controls. Never report the raw strings.
-            const {dates, dedicated, isMetadata, edited, relative} = readDates(card);
+            const {dates, dedicated, isMetadata, edited, relative, publicationLabelVerified} = readDates(card);
             if (!dates.size) {
                 if (!dedicated.length) out.date_missing_dedicated_node++;
                 if (dedicated.some(el => el.children.length)) out.date_missing_nested_node++;
@@ -1016,6 +1025,7 @@ def audit_loaded_fields(page, observed_unique, *, include_records=False, expecte
                 records.push({source_id:id, author:txt(card.querySelector('.d4r55')),
                     rating:ratings.size === 1 ? [...ratings][0] : null,
                     date_label:dates.size === 1 ? [...dates][0] : null,
+                    publication_label_verified:publicationLabelVerified,
                     body:scoped.text, body_scope:scoped.kind,
                     body_absence_evidence:scoped.absence_evidence || null,
                     // Diagnostic only: replicate the previous extractor's first

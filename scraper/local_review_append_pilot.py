@@ -6,9 +6,11 @@ existing backend credentials; never exports Chrome cookies or review text.
 """
 import argparse
 from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -58,6 +60,40 @@ def acceptance_rejection(raw, evidence):
     return None
 
 
+def publication_time():
+    return time.time()
+
+
+def publication_age_result(raw, cutoff, observed_at, *, display_since=None):
+    """Conservative date bounds for the site-displayed publication label."""
+    if cutoff is None or cutoff >= observed_at:
+        return 'publication_baseline_unavailable'
+    label = raw.get('date_label')
+    if (raw.get('publication_label_verified') is not True or not isinstance(label,str)
+            or re.search(r'\b(?:edited|updated)\b|수정',label,re.I)):
+        return 'publication_date_unverified'
+    age = probe.relative_age_interval(label)
+    if age is not None:
+        earliest = (observed_at if display_since is None else display_since) - age[1]
+        latest = observed_at - age[0]
+    else:
+        day, source = probe.local_date_value(label, datetime.fromtimestamp(observed_at, timezone.utc).date()
+                                            + timedelta(days=1), production)
+        if source != 'displayed':
+            return 'publication_date_unverified'
+        # A calendar date alone does not identify a timezone. Bound the
+        # complete day across UTC+14 through UTC-12, without assuming KST.
+        midnight = datetime.combine(date.fromisoformat(day), datetime.min.time(), tzinfo=timezone.utc).timestamp()
+        earliest, latest = midnight - 14*3600, min(midnight + 36*3600, observed_at)
+        if earliest > latest:
+            return 'publication_date_unverified'
+    if earliest > cutoff:
+        return None
+    if latest <= cutoff:
+        return 'publication_predates_daily_window'
+    return 'publication_date_overlaps_daily_window'
+
+
 class SourceWriter:
     """Actual append path: atomic source links/rows/receipts, durable retries."""
     def __init__(self, config, store, journal_path, *, commit, run_id=None, deadline=None,
@@ -98,8 +134,13 @@ class SourceWriter:
         self.partial_candidates = None
         self.daily_boundary_kind = None
         self.daily_boundary = None
-        self.daily_holds = set(self.journal.daily_candidates(self.store['id'])) - self.known
         self.historical_ids = set(self.journal.backlog(self.store['id']))
+        daily_pending = self.journal.daily_candidates(self.store['id'])
+        self.daily_holds = set(daily_pending) - self.known - self.historical_ids
+        self.unanchored_daily_ids = {h for h in self.daily_holds if daily_pending[h] == 'publication_baseline_unavailable'}
+        self.publication_cutoff = self.journal.publication_cutoff(self.store['id'])
+        self.publication_observed_at = None
+        self.publication_display_since = publication_time()
         self.excluded_historical = set()
         self.backfill_previous = self.journal.backfill_progress(store['id'])
         self.backfill_deferred = set(self.journal.backlog(store['id'])) if not self.backfill_previous['reconcile_next'] else set()
@@ -141,6 +182,8 @@ class SourceWriter:
             self.checkpoint_daily('VERIFYING_CANDIDATES' if candidates is not None else 'DISCOVERING_BOUNDARY')
             if candidates is None:
                 return dict(observed=len(ids), boundary_reached=False)
+            if self.daily_candidates is not None and self.publication_observed_at is None:
+                self.publication_observed_at = publication_time()
             scope = set(candidates) | (self.daily_holds & set(self.observed))
             self.excluded_historical.update(scope & self.historical_ids)
             scope.difference_update(self.historical_ids)
@@ -171,6 +214,13 @@ class SourceWriter:
                 break
             chosen = set(pending[offset:offset+batch_size])
             _, before = probe.audit_loaded_fields(page,len(chosen),include_records=True,selected_ids=chosen)
+            if {row['source_id'] for row in before} != chosen:
+                raise ValueError('STREAM_METADATA_CHANGED')
+            if daily:
+                before = self.daily_new_records(before,publication_time())
+                chosen = {row['source_id'] for row in before}
+                if not chosen:
+                    continue
             evidence = {}
             audit_deadline = time.monotonic() + probe.COUNT_BODY_SECONDS
             if self.deadline is not None:
@@ -182,8 +232,8 @@ class SourceWriter:
                     raise ValueError('ACCESS_RESTRICTED_STOPPED')
                 raise ValueError('STREAM_CONTEXT_LOST')
             _, after = probe.audit_loaded_fields(page,len(chosen),include_records=True,selected_ids=chosen)
-            original_meta = {r['source_id']:(r['author'],r['rating'],r['date_label']) for r in before}
-            actual_meta = {r['source_id']:(r['author'],r['rating'],r['date_label']) for r in after}
+            original_meta = {r['source_id']:(r['author'],r['rating'],r['date_label'],r.get('publication_label_verified')) for r in before}
+            actual_meta = {r['source_id']:(r['author'],r['rating'],r['date_label'],r.get('publication_label_verified')) for r in after}
             if set(original_meta) != chosen or original_meta != actual_meta:
                 raise ValueError('STREAM_METADATA_CHANGED')
             if daily and not complete_feed:
@@ -211,9 +261,13 @@ class SourceWriter:
                     boundary_reached=boundary, boundary_kind=kind)
 
     def record_daily_scope(self, candidates):
-        self.daily_holds = (self.daily_holds | set(candidates)) - self.known
+        resolved = self.known | self.historical_ids
+        self.daily_holds = (self.daily_holds | set(candidates)) - resolved
+        if self.publication_cutoff is None:
+            self.unanchored_daily_ids.update(self.daily_holds)
+            self.held.update((h,'publication_baseline_unavailable') for h in self.daily_holds)
         if self.commit:
-            self.journal.record_daily_candidates(self.store['id'], candidates, self.known, self.held)
+            self.journal.record_daily_candidates(self.store['id'], candidates, resolved, self.held)
 
     def verified_visible_order(self, page, reviews, store_key, depth, *, require_date_contrast=True):
         if probe.blocked(page):
@@ -295,7 +349,7 @@ class SourceWriter:
         return self.frontier_prefix() is not None or getattr(self, 'daily_boundary_kind', None) == 'verified_recent_overlap'
 
     def save_progress(self, *, newest_verified=False, complete=False, finished=False, bounded_stop=False,
-                      small_feed_save=False, daily=False):
+                      small_feed_save=False, daily=False, publication_observation_verified=False):
         if not self.commit:
             return {}
         frontier=getattr(self,'daily_frontier',None)
@@ -313,11 +367,17 @@ class SourceWriter:
             self.journal.record_backfill_progress(self.store['id'],self.backfill_previous,len(self.observed),
                 reconcile_next=not self.backfill_previous['reconcile_next'] and
                     (complete or len(self.observed)<=self.backfill_previous['max_observed']))
+        # Keep the previous cutoff while any candidate still needs to be retried.
+        # For legacy journals, start measuring only from a new verified observation.
+        publication_observed_at = None
+        if (finished and publication_observation_verified and not self.journal.pending_requests(self.store['id'])
+                and (self.publication_cutoff is None or not self.daily_holds)):
+            publication_observed_at = self.publication_observed_at or publication_time()
         # A daily observation changes the frontier, not historical coverage.
         self.journal.record_progress(self.store['id'],self.observed,self.known,self.held,
             frontier_generation=(frontier['generation'] if frontier else 0) if advance else None,
             small_feed_generation=((self.small_feed or {}).get('generation',0)) if small_feed_save else None,
-            track_history=not daily,
+            track_history=not daily, publication_observed_at=publication_observed_at,
             unknown_history=(frontier['unknown_history'] if advance and frontier else True) if daily and advance
                             else None if daily else not complete and (not reached or not frontier or frontier['unknown_history']))
         return dict(backfill_pass_kind='RECONCILE' if self.backfill_previous['reconcile_next'] else 'ADVANCE',
@@ -456,7 +516,30 @@ class SourceWriter:
                 accepted.append(item)
         return accepted
 
+    def daily_new_records(self, records, observed_at):
+        verified = []
+        for raw in records:
+            source = production.hash_google_source_review_id(self.store['id'],raw.get('source_id'))
+            if source in self.known or source in self.historical_ids:
+                continue
+            reason = ('publication_baseline_unavailable' if source in self.unanchored_daily_ids
+                      else publication_age_result(raw, self.publication_cutoff, observed_at,
+                                                  display_since=self.publication_display_since))
+            if reason == 'publication_predates_daily_window':
+                if self.commit:
+                    self.journal.record_historical_candidate(self.store['id'],source)
+                self.historical_ids.add(source)
+                self.excluded_historical.add(source)
+                self.held.pop(source,None)
+            elif reason:
+                self.held[source] = reason
+            else:
+                verified.append(raw)
+        return verified
+
     def append(self, records, evidence, *, daily=False):
+        if daily:
+            records = self.daily_new_records(records, publication_time())
         items = self.plan(records, evidence)
         if not self.commit:
             return dict(status='DRY_RUN', ready=len(items), held=len(self.held))

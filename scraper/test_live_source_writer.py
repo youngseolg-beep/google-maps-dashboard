@@ -33,7 +33,8 @@ import scraper as production
 
 
 def card(identity, *, author='Synthetic reviewer', body='Synthetic body', date='2 days ago'):
-    return dict(source_id=identity,author=author,body=body,body_scope='PRIMARY',rating=5,date_label=date)
+    return dict(source_id=identity,author=author,body=body,body_scope='PRIMARY',rating=5,date_label=date,
+                publication_label_verified=True)
 
 
 def evidence(records):
@@ -60,6 +61,40 @@ class WriterPlanning(unittest.TestCase):
                     batch.main()
                 self.assertEqual(err.exception.code,2)
                 auth.assert_not_called()
+
+    def test_daily_publication_requires_clear_date_bounds_and_unedited_metadata(self):
+        now = 1_800_000_000
+        cutoff = now - 6*3600
+        check = pilot.publication_age_result
+        row = card('proof',date='2 hours ago')
+        self.assertIsNone(check(row,cutoff,now))
+        self.assertEqual(check(row,None,now),'publication_baseline_unavailable')
+        self.assertEqual(check(row,cutoff,now,display_since=cutoff+3600),'publication_date_overlaps_daily_window')
+        self.assertEqual(check(dict(row,date_label='8 hours ago'),cutoff,now),'publication_predates_daily_window')
+        self.assertEqual(check(dict(row,date_label='6 hours ago'),cutoff,now),'publication_date_overlaps_daily_window')
+        self.assertEqual(check(dict(row,date_label='Edited 2 hours ago'),cutoff,now),'publication_date_unverified')
+        self.assertEqual(check(dict(row,publication_label_verified=False),cutoff,now),'publication_date_unverified')
+        self.assertEqual(check(dict(row,date_label=None),cutoff,now),'publication_date_unverified')
+
+    @unittest.skipUnless(shutil.which('node'),'Node required for publication metadata fixture')
+    def test_daily_publication_dom_rejects_edited_and_fallback_labels(self):
+        source=pilot.probe.REVIEW_DATE_METADATA_JS
+        js=r"""
+const readDates=eval('('+JSON.parse(require('fs').readFileSync(0,'utf8'))+')');
+function node(innerText,title=''){
+    return {innerText,children:[],getClientRects:()=>[1],closest:()=>null,
+            getAttribute:attr=>attr==='title'?title:''};
+}
+for(const mode of ['published','edited','hidden-marker','separate-marker','fallback']){
+    const date=node(mode==='edited'?'Edited 2 hours ago':'2 hours ago',mode==='hidden-marker'?'Edited':'');
+    const nodes=mode==='separate-marker'?[date,node('Edited')]:[date];
+    const card={querySelectorAll:sel=>sel==='.rsqaof,.xRkPPb'?(mode==='fallback'?[]:[date]):nodes};
+    console.log(JSON.stringify([mode,readDates(card).publicationLabelVerified]));
+}
+"""
+        result=subprocess.run(['node','-e',js],input=json.dumps(source),text=True,capture_output=True,check=True)
+        self.assertEqual(dict(json.loads(line) for line in result.stdout.splitlines()),
+                         {'published':True,'edited':False,'hidden-marker':False,'separate-marker':False,'fallback':False})
 
     def test_daily_overlap_quorum_requires_current_linked_tail_and_stable_ids(self):
         from review_incremental_boundary import daily_overlap
@@ -1466,7 +1501,7 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
 
 
     def run_frontier_capture(self,records,proof,*,mode='bootstrap',verified=True,stop=None,verify_receipts=False,
-                             small=False,small_ui=False,discovery=None,run_id=None,partial=False):
+                             small=False,small_ui=False,discovery=None,run_id=None,partial=False,published_at=None):
         (Path(self.tmp.name)/'SVReviewMaster').mkdir(exist_ok=True)
         task=dict(key='frontier-fixture',store_id=self.store['id'],name=self.store['store_name'],
                   country='Synthetic',pair='fixture',url='https://www.google.com/maps/place/fixture')
@@ -1518,7 +1553,10 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
                         stop_reason=stop or ('FRONTIER_BOOTSTRAP_HEAD_REACHED' if len(records)>=30 and mode=='bootstrap'
                                              else 'OBSERVED_FRONTIER_REACHED' if mode=='recent' else 'EXPECTED_TOTAL_REACHED'),
                         newest_sort_status='NEWEST_SORT_BEHAVIOR_VERIFIED',expected_total_user_observed=len(records))
+        if published_at is None:
+            published_at = 1_800_000_000 - (10*86400 if mode=='bootstrap' else 0)
         with patch.dict(os.environ,LOCALAPPDATA=self.tmp.name), \
+             patch.object(pilot,'publication_time',return_value=published_at), \
              patch.object(pilot.probe,'verified_db_store',return_value=self.store), \
              patch.object(pilot.probe,'run_once',side_effect=capture) as browser, \
              patch.object(pilot.probe,'blocked',return_value=False), \
@@ -1591,6 +1629,73 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(journal.backlog(self.store['id']),{old_hash:'capture_unresolved'})
         self.assertEqual(journal.daily_candidates(self.store['id']),{})
         journal.close()
+
+    def test_daily_uncollected_older_id_is_excluded_and_ambiguous_id_retries_independently(self):
+        now = 1_800_000_000
+        prior=[card(f'publication-prior-{i}',author=f'Prior {i}') for i in range(30)]
+        self.run_frontier_capture(prior,evidence(prior),published_at=now-6*3600)
+        before=self.saved()
+        older=card('unlisted-old',author='Previously uncollected',date='3 days ago')
+        new=card('publication-new',author='Confirmed recent',date='2 hours ago')
+        unresolved=card('publication-held',author='Unverified date',date='2 hours ago')
+        unresolved['publication_label_verified']=False
+        old_hash=production.hash_google_source_review_id(self.store['id'],older['source_id'])
+        held_hash=production.hash_google_source_review_id(self.store['id'],unresolved['source_id'])
+        journal=self.frontier_journal()
+        self.assertEqual(journal.backlog(self.store['id']),{})
+        frontier=journal.frontier(self.store['id'])
+        journal.close()
+        visible=[new,unresolved]+prior[:7]+[older]+prior[8:]
+        result,audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now)
+        self.assertEqual(result['status'],'PARTIAL_APPEND_CONFIRMED')
+        self.assertEqual(result['confirmed_new'],1)
+        self.assertEqual(result['daily_unresolved'],1)
+        self.assertEqual(result['excluded_historical_candidates'],1)
+        self.assertEqual(audited,[new['source_id']])
+        self.assertTrue(all(row in self.saved() for row in before))
+        journal=self.frontier_journal()
+        self.assertEqual(journal.frontier(self.store['id']),frontier)
+        self.assertEqual(journal.publication_cutoff(self.store['id']),now-6*3600)
+        self.assertEqual(journal.daily_candidates(self.store['id']),{held_hash:'publication_date_unverified'})
+        self.assertEqual(journal.backlog(self.store['id']),{old_hash:'publication_predates_daily_window'})
+        journal.close()
+        unresolved['publication_label_verified']=True
+        result,audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now+60)
+        self.assertEqual(result['status'],'DAILY_COMPLETE')
+        self.assertEqual(result['confirmed_new'],1)
+        self.assertEqual(audited,[unresolved['source_id']])
+        result, audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now+120)
+        self.assertEqual(result['confirmed_new'],0)
+        self.assertEqual(audited,[])
+        self.assertEqual(len(self.saved()),32)
+        self.assertTrue(all(row in self.saved() for row in before))
+
+    def test_legacy_frontier_without_date_reference_starts_safe_and_retains_individual_hold(self):
+        now = 1_800_000_000
+        prior=[card(f'legacy-time-{i}',author=f'Prior {i}') for i in range(30)]
+        self.run_frontier_capture(prior,evidence(prior))
+        journal=self.frontier_journal()
+        with journal.db:
+            journal.db.execute('DELETE FROM daily_publication_cutoffs WHERE store_id=?',(self.store['id'],))
+        old=journal.frontier(self.store['id'])
+        journal.close()
+        unanchored=card('legacy-uncertain',author='Initially unanchored',date='5 minutes ago')
+        first=[unanchored]+prior
+        result,audited,_=self.run_frontier_capture(first,evidence(first),mode='recent',published_at=now)
+        self.assertEqual(result['status'],'PARTIAL_NO_READY_ROWS')
+        self.assertEqual(result['held_reasons'],{'publication_baseline_unavailable':1})
+        self.assertEqual(audited,[])
+        journal=self.frontier_journal()
+        self.assertEqual(journal.frontier(self.store['id']),old)
+        self.assertEqual(journal.publication_cutoff(self.store['id']),now)
+        journal.close()
+        new=card('legacy-next-fresh',author='New after reference',date='5 minutes ago')
+        second=[new,unanchored]+prior
+        result,audited,_=self.run_frontier_capture(second,evidence(second),mode='recent',published_at=now+3600)
+        self.assertEqual(result['status'],'PARTIAL_APPEND_CONFIRMED')
+        self.assertEqual(result['confirmed_new'],1)
+        self.assertEqual(result['daily_unresolved'],1)
+        self.assertEqual(audited,[new['source_id']])
 
     def test_daily_does_not_record_unaudited_cards_beyond_overlap_as_existing(self):
         old=[card(f'tail-old-{i}',author=f'Prior {i}') for i in range(30)]
@@ -1844,14 +1949,14 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(result['daily_unresolved'],0)
         self.assertEqual(result['historical_backlog'],2)
         self.assertFalse(result['database_writes'])
-        live.append(card('genuine-new',author='New distinct reviewer'))
-        result,_,_=self.run_frontier_capture(live,evidence(live),mode='recent',small=True)
+        live.append(card('genuine-new',author='New distinct reviewer',date='5 minutes ago'))
+        result,_,_=self.run_frontier_capture(live,evidence(live),mode='recent',small=True,published_at=1_800_003_600)
         self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],1)
         self.assertTrue(all(r in self.saved() for r in before))
         journal=self.frontier_journal();head=journal.small_feed(self.store['id']);journal.close()
-        live.append(card('new-unverified',author='New unverified reviewer'))
+        live.append(card('new-unverified',author='New unverified reviewer',date='5 minutes ago'))
         proof=evidence(live);proof.pop(hashlib.sha256(b'new-unverified').hexdigest())
-        result,_,_=self.run_frontier_capture(live,proof,mode='recent',small=True)
+        result,_,_=self.run_frontier_capture(live,proof,mode='recent',small=True,published_at=1_800_007_200)
         self.assertEqual(result['daily_unresolved'],1);self.assertNotEqual(result['daily_status'],'COMPLETED')
         journal=self.frontier_journal();self.assertEqual(journal.small_feed(self.store['id']),head);self.assertIsNone(journal.frontier(self.store['id']));journal.close()
 

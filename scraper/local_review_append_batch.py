@@ -106,9 +106,11 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
             if daily_only:
                 writer.checkpoint_daily(report.get('stop_reason') or report['status'])
             progress = writer.save_progress(newest_verified=newest and not small_complete,complete=complete,
-                                            finished=bootstrap_ready if bootstrap else finished,
+                                            finished=(bootstrap_ready or small_ready) if bootstrap else finished,
                                             small_feed_save=small_ready,
                                             daily=daily_only,
+                                            publication_observation_verified=(bootstrap_ready or (small_complete and (daily_only or small_ready))
+                                                or (daily_only and newest and writer.daily_candidates is not None)),
                                             bounded_stop=report.get("status")=="COLLECTION_TIME_BUDGET")
             if not progress:
                 progress=dict(backfill_pass_kind='RECONCILE' if writer.backfill_previous['reconcile_next'] else 'ADVANCE',

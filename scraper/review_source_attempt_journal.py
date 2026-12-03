@@ -75,6 +75,7 @@ class AttemptJournal:
             self.db.execute('CREATE TABLE IF NOT EXISTS daily_frontier_checkpoints (store_id TEXT NOT NULL,run_id INTEGER NOT NULL,evidence BLOB NOT NULL,PRIMARY KEY(store_id,run_id))')
             self.db.execute('CREATE TABLE IF NOT EXISTS daily_review_candidates (store_id TEXT NOT NULL,source_hash TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(store_id,source_hash))')
             self.db.execute('CREATE TABLE IF NOT EXISTS initial_review_collection (store_id TEXT PRIMARY KEY,completed INTEGER NOT NULL CHECK(completed IN (0,1)))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS daily_publication_cutoffs (store_id TEXT PRIMARY KEY,observed_at REAL NOT NULL)')
 
     def close(self):
         self.db.close()
@@ -121,6 +122,16 @@ class AttemptJournal:
                                 'ON CONFLICT(store_id,source_hash) DO UPDATE SET reason=excluded.reason WHERE ? IS NOT NULL',
                                 (store_id,source,held.get(source,'capture_unresolved'),held.get(source)))
 
+    def publication_cutoff(self, store_id):
+        row = self.db.execute('SELECT observed_at FROM daily_publication_cutoffs WHERE store_id=?',
+                              (store_id,)).fetchone()
+        return row[0] if row else None
+
+    def record_historical_candidate(self, store_id, source):
+        with self.db:
+            self.db.execute('INSERT INTO historical_backlog VALUES (?,?,?) ON CONFLICT DO NOTHING',
+                            (store_id,source,'publication_predates_daily_window'))
+
     def initial_history_state(self, store_id):
         row = self.db.execute('SELECT completed FROM initial_review_collection WHERE store_id=?',(store_id,)).fetchone()
         return bool(row[0]) if row else None
@@ -144,7 +155,8 @@ class AttemptJournal:
         return dict(generation=row[0],ids=ids)
 
     def record_progress(self, store_id, observed, known, held, *, frontier_generation=None,
-                        unknown_history=None, small_feed_generation=None, frontier_observation=None, track_history=True):
+                        unknown_history=None, small_feed_generation=None, frontier_observation=None, track_history=True,
+                        publication_observed_at=None):
         """Save observed progress and outstanding IDs atomically, without advancing a DB baseline."""
         if (not valid(store_id,UUID) or len(set(observed))!=len(observed)
                 or any(not valid(h,HEX) for h in observed)):
@@ -197,6 +209,10 @@ class AttemptJournal:
                                     (store_id, frontier_generation+1, payload))
             elif unknown_history is not None:
                 self.db.execute('UPDATE daily_frontiers SET unknown_history=? WHERE store_id=?',(int(unknown_history),store_id))
+            if publication_observed_at is not None:
+                self.db.execute('INSERT INTO daily_publication_cutoffs VALUES (?,?) '
+                                'ON CONFLICT(store_id) DO UPDATE SET observed_at=max(observed_at,excluded.observed_at)',
+                                (store_id,publication_observed_at))
 
     def backfill_progress(self, store_id):
         row=self.db.execute('SELECT generation,max_observed,reconcile_next FROM backfill_progress WHERE store_id=?',(store_id,)).fetchone()

@@ -26,8 +26,13 @@ is pending. Individually verified candidates can still be appended within a
 verified recent prefix when discovery reaches its reserve. The local journal
 tracks unresolved daily candidates separately from historical backlog. IDs already
 recorded in that backlog stay excluded even when they appear inside the recent
-window. Existing
-historical reviews, backlog, and saved secondary evidence remain in place.
+window. A candidate outside the backlog must also show an unedited publication
+label whose entire conservative time range is after the preceding verified daily
+observation. Candidates whose range is wholly earlier are excluded. Missing,
+edited, or overlapping date evidence remains an individual daily hold. On legacy
+journals without a dated reference, the next verified observation starts the
+clock without guessing an earlier date or releasing unanchored candidates.
+Historical reviews, backlog, and saved secondary evidence remain in place.
 The daily collector neither requires nor seeds a 40-ID secondary frontier.
 
 Historical collection is a one-time onboarding operation. For one exact newly
