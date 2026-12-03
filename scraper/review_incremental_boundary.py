@@ -3,6 +3,9 @@ import re
 
 HASH = re.compile(r"[0-9a-f]{64}")
 MIN_OVERLAP = 30
+RECOVERY_TAIL = 10
+RECOVERY_WINDOW = MIN_OVERLAP + RECOVERY_TAIL
+RECOVERY_SCAN_LIMIT = 90
 MAX_WINDOW = 10000  # Same hard bound as the live Maps scan.
 
 
@@ -33,6 +36,29 @@ def observed_frontier_prefix(head, observed):
 
 def observed_frontier_reached(head, observed):
     return observed_frontier_prefix(head, observed) is not None
+
+
+def recovery_frontier_prefix(head, prior, observed, confirmed):
+    """Return candidate IDs only when an independent saved tail closes the gap."""
+    if (not valid_sequence(head) or len(head) != MIN_OVERLAP
+            or not valid_sequence(prior) or len(prior) != RECOVERY_WINDOW
+            or prior[:MIN_OVERLAP] != head or not valid_sequence(observed)):
+        return None
+    visible = observed[:RECOVERY_SCAN_LIMIT]
+    missing = set(head).difference(observed)
+    if len(missing) != 1:
+        return None
+    tail = prior[MIN_OVERLAP:]
+    if not missing.union(tail).issubset(confirmed) or tail[0] not in visible:
+        return None
+    start = visible.index(tail[0])
+    end = start + RECOVERY_TAIL
+    if visible[start:end] != tail:
+        return None
+    primary = set(head)
+    if [h for h in visible[:start] if h in primary] != [h for h in head if h not in missing]:
+        return None
+    return [h for h in visible[:start] if h not in primary]
 
 
 def observed_frontier_summary(head, observed):

@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from review_source_recovery import classify_recovery
+from review_incremental_boundary import RECOVERY_WINDOW, valid_sequence
 
 HEX = re.compile(r"[0-9a-f]{64}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -13,6 +14,35 @@ UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 def valid(value, pattern):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def frontier_checkpoint_blob(data, *, decrypt=False):
+    """Current-user DPAPI on Windows. Non-Windows is used by isolated tests."""
+    if os.name != 'nt':
+        return data
+    import ctypes
+    from ctypes import wintypes
+
+    class DataBlob(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('data', ctypes.c_void_p)]
+
+    buffer = ctypes.create_string_buffer(data)
+    source = DataBlob(len(data), ctypes.addressof(buffer))
+    result = DataBlob()
+    crypt = ctypes.WinDLL('crypt32', use_last_error=True)
+    transform = crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
+    transform.argtypes = [ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DataBlob)]
+    transform.restype = wintypes.BOOL
+    if not transform(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    release = ctypes.WinDLL('kernel32').LocalFree
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = ctypes.c_void_p
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        release(result.data)
 
 
 class AttemptJournal:
@@ -41,6 +71,8 @@ class AttemptJournal:
             self.db.execute('CREATE TABLE IF NOT EXISTS backfill_progress (store_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,max_observed INTEGER NOT NULL,reconcile_next INTEGER NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS daily_frontiers (store_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, head TEXT NOT NULL, unknown_history INTEGER NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS small_feed_observations (store_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,ids TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS daily_frontier_observations (store_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,observation BLOB NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS daily_frontier_checkpoints (store_id TEXT NOT NULL,run_id INTEGER NOT NULL,evidence BLOB NOT NULL,PRIMARY KEY(store_id,run_id))')
 
     def close(self):
         self.db.close()
@@ -52,6 +84,27 @@ class AttemptJournal:
     def backlog(self, store_id):
         return dict(self.db.execute('SELECT source_hash,reason FROM historical_backlog WHERE store_id=?',(store_id,)))
 
+    def frontier_observation(self, store_id, generation):
+        row = self.db.execute('SELECT observation FROM daily_frontier_observations WHERE store_id=? AND generation=?',
+                              (store_id, generation)).fetchone()
+        return json.loads(frontier_checkpoint_blob(row[0], decrypt=True)) if row else None
+
+    def save_frontier_checkpoint(self, store_id, run_id, evidence):
+        payload = frontier_checkpoint_blob(json.dumps(evidence, separators=(',', ':')).encode())
+        with self.db:
+            self.db.execute('INSERT INTO daily_frontier_checkpoints VALUES (?,?,?) '
+                            'ON CONFLICT(store_id,run_id) DO UPDATE SET evidence=excluded.evidence',
+                            (store_id, run_id, payload))
+
+    def confirmed_source_links(self, store_id):
+        confirmed = set()
+        for (result,) in self.db.execute('SELECT result FROM source_requests WHERE store_id=? AND result IS NOT NULL',
+                                         (store_id,)):
+            for item in json.loads(result)['outcomes']:
+                if item['status'] in {'inserted', 'existing_source', 'linked_legacy'}:
+                    confirmed.add((item['source_hash'], item['review_id']))
+        return confirmed
+
     def small_feed(self,store_id):
         row=self.db.execute('SELECT generation,ids FROM small_feed_observations WHERE store_id=?',(store_id,)).fetchone()
         if row is None:return None
@@ -62,7 +115,8 @@ class AttemptJournal:
             raise ValueError('SMALL_FEED_OBSERVATION_INVALID')
         return dict(generation=row[0],ids=ids)
 
-    def record_progress(self, store_id, observed, known, held, *, frontier_generation=None, unknown_history=None, small_feed_generation=None):
+    def record_progress(self, store_id, observed, known, held, *, frontier_generation=None,
+                        unknown_history=None, small_feed_generation=None, frontier_observation=None):
         """Save observed progress and outstanding IDs atomically, without advancing a DB baseline."""
         if (not valid(store_id,UUID) or len(set(observed))!=len(observed)
                 or any(not valid(h,HEX) for h in observed)):
@@ -86,16 +140,34 @@ class AttemptJournal:
                 self.db.execute('DELETE FROM historical_backlog WHERE store_id=? AND source_hash=?',(store_id,source))
             for source in observed:
                 if source not in known:
-                    self.db.execute('INSERT INTO historical_backlog VALUES (?,?,?) ON CONFLICT(store_id,source_hash) DO UPDATE SET reason=excluded.reason',
-                                    (store_id,source,held.get(source,'capture_unresolved')))
+                    reason = held.get(source)
+                    self.db.execute('INSERT INTO historical_backlog VALUES (?,?,?) '
+                                    'ON CONFLICT(store_id,source_hash) DO UPDATE SET reason=excluded.reason WHERE ? IS NOT NULL',
+                                    (store_id,source,reason or 'capture_unresolved',reason))
             if frontier_generation is not None:
                 if len(observed)<30:
                     raise ValueError('LOCAL_FRONTIER_TOO_SHORT')
+                self.db.execute('UPDATE daily_frontiers SET generation=generation WHERE store_id=?',(store_id,))
+                pending = self.db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='source_requests'").fetchone()
+                if pending and self.db.execute('SELECT 1 FROM source_requests WHERE store_id=? AND result IS NULL LIMIT 1',
+                                               (store_id,)).fetchone():
+                    raise ValueError('LOCAL_FRONTIER_PENDING_REQUEST')
                 previous=self.frontier(store_id)
                 if (previous['generation'] if previous else 0)!=frontier_generation:
                     raise ValueError('LOCAL_FRONTIER_GENERATION_CONFLICT')
                 self.db.execute('INSERT INTO daily_frontiers VALUES (?,?,?,?) ON CONFLICT(store_id) DO UPDATE SET generation=excluded.generation,head=excluded.head,unknown_history=excluded.unknown_history',
                     (store_id,frontier_generation+1,json.dumps(observed[:30]),int(unknown_history is not False)))
+                if frontier_observation is not None:
+                    if (not valid_sequence(frontier_observation) or len(frontier_observation) != RECOVERY_WINDOW
+                            or frontier_observation != observed[:RECOVERY_WINDOW]
+                            or not set(frontier_observation).issubset(known)):
+                        raise ValueError('LOCAL_FRONTIER_OBSERVATION_INVALID')
+                    payload = frontier_checkpoint_blob(json.dumps(frontier_observation).encode())
+                    self.db.execute('INSERT INTO daily_frontier_observations VALUES (?,?,?) '
+                                    'ON CONFLICT(store_id) DO UPDATE SET generation=excluded.generation,observation=excluded.observation',
+                                    (store_id, frontier_generation+1, payload))
+                else:
+                    self.db.execute('DELETE FROM daily_frontier_observations WHERE store_id=?',(store_id,))
             elif unknown_history is not None:
                 self.db.execute('UPDATE daily_frontiers SET unknown_history=? WHERE store_id=?',(int(unknown_history),store_id))
 

@@ -2488,7 +2488,9 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
         check_collection_deadline(deadline)
         report["phase"] = "scroll_review_pane"
         max_rounds = count_round_limit if expected_total is not None else 8
+        recovery_seed_scrolls = 0
         for i in range(1, max_rounds + 1):
+            seed_tail = False
             check_collection_deadline(deadline)
             if blocked(page):
                 report["status"] = "ACCESS_RESTRICTED_STOPPED"
@@ -2511,9 +2513,15 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         count_round_limit,count_second_limit=fallback_limits
                 state = stream(page, reviews, recent_verified=stream_recent and not fallback_backfill)
                 report['stream'] = state
-                if state['boundary_reached'] and not fallback_backfill:
+                seed_tail = (state.get('seed_recovery_tail') and recovery_seed_scrolls < 2
+                             and (deadline is None or deadline - time.monotonic() >= 15)
+                             and (expected_total is None or len(seen) < expected_total))
+                if state['boundary_reached'] and seed_tail:
+                    recovery_seed_scrolls += 1
+                elif state['boundary_reached'] and not fallback_backfill:
                     report['stop_reason'] = ('FRONTIER_BOOTSTRAP_HEAD_REACHED' if state.get('boundary_kind')=='bootstrap'
                                              else 'COMMITTED_BOUNDARY_REACHED' if state.get('boundary_kind','committed')=='committed'
+                                             else 'RECOVERY_FRONTIER_REACHED' if state.get('boundary_kind')=='recovered'
                                              else 'OBSERVED_FRONTIER_REACHED')
                     break
             if recent_limit is not None and len(seen) >= min(expected_total, recent_limit):
@@ -2595,7 +2603,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             elif fresh_depth_status(report["initial_unique"], len(seen)) == "REVIEW_DEPTH_VERIFIED":
                 break
             idle = 0 if advanced else idle + 1
-            if idle >= (4 if expected_total is not None else 3):
+            if not seed_tail and idle >= (4 if expected_total is not None else 3):
                 if expected_total is not None:
                     evidence = initial_card_evidence(page)
                     event = {"round": i, "unique": len(seen), "geometry": geometry,
@@ -2854,6 +2862,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             report["stop_reason"]="COLLECTION_TIME_BUDGET"
         report["status"] = (
             "COLLECTION_TIME_BUDGET" if isinstance(exc,CollectionBudgetExpired) else
+            "ACCESS_RESTRICTED_STOPPED" if isinstance(exc, ValueError) and str(exc) == "ACCESS_RESTRICTED_STOPPED" else
             "BROWSER_CONNECTION_LOST"
             if report["error_type"] == "TargetClosedError" else "PROBE_ERROR"
         )

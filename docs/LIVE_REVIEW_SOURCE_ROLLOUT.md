@@ -1018,3 +1018,40 @@ resume selector가 의도적으로 제외하므로 같은 --store-name으로 다
 period/NEW/LOW/keyword, rating·trend 날짜 처리, inactive 제외, targeted overlay와
 NEW ID 유지, 실패/미시도/uncertain 결과를 포함한다. 실제 DB run 데이터의 VM 대조는
 브라우저 시각 검증 또는 새 수집 실행을 대신하지 않는다.
+
+## Run 147 — 일일 frontier ID 누락 복구
+
+Saemaeul Melbourne은 최신순 행동 검증을 통과했지만 이전 ID 30개 중 29개만
+관측했다. 110개 관측, 신규 삽입 5개, 미해결 7개에서 180초 매장 예산을
+소진했다. 이 run에는 ID 순서가 남아 있지 않아 빠진 ID나 그 원인은 확인할 수 없다.
+
+일일 모드는 먼저 DOM ID와 순서를 확인한다. 경계 탐색 중에는 본문을 열거나
+과거 리뷰 전체를 조회하지 않는다. 경계가 확인되면 그 앞과 사이에 있는 아직
+저장되지 않은 후보만 검증한다. 경계 뒤의 body audit과 오래된 backlog 처리는
+historical backfill에서 수행한다. 일일 경계를 못 찾으면 daily_unresolved는
+미확정(null)이고 관측 후보는 보호된 로컬 체크포인트에 남는다.
+
+기본 30-ID 경계와 엄격한 DB baseline 판정은 그대로다. 보조 경계의 조건은 다음과 같다.
+
+1. 이전에 성공한 일일 실행이 저장한 현재 frontier generation의 실제 연속 40-ID
+   관측이 있어야 한다. 앞 30개는 해당 primary head이고 뒤 10개가 보조 구간이다.
+   가능한 경우 정상 완료 경계 이후 최대 두 번의 일반 스크롤로 보조 구간을 확보한다.
+2. 현재 최신순 검증이 유효하고, 처음 90개 안에서 이전 primary 30개 중 정확히
+   하나가 미관측이며 나머지 29개가 이전 순서 그대로 보조 구간 앞에 있어야 한다.
+   뒤 10개는 같은 순서의 연속 구간으로 전부 관측돼야 한다.
+3. 미관측 primary ID와 보조 구간의 10개 ID 각각에 대해 현재 같은 매장의
+   source link와 로컬 확정 receipt의 source hash 및 review ID가 일치해야 한다.
+   이후 동일 DOM 순서를 재확인하고 보조 구간 끝까지 날짜 순서 증거를 확인한다.
+4. 보조 구간 전까지 끼어든 모든 신규 후보를 기존 identity/body 규칙으로 검증하고
+   저장 결과를 확정해야 한다. 미해결 후보, pending 요청, 시간 제한, 최신순·매장
+   문맥 이탈이 있으면 daily 완료나 frontier 갱신을 허용하지 않는다.
+
+이전 30개만 저장한 설치에서는 성공한 일일 관측으로 보조 구간을 확보하기 전까지
+이 경로를 사용할 수 없다. 29/30 자체는 통과 조건이 아니다. 누락을 삭제로 단정하지
+않으며 전체 과거 범위 완료나 DB baseline 전진의 근거로 쓰지 않는다.
+
+동일 Windows 사용자 DPAPI로 보호한 journal의 `daily_frontier_checkpoints`에는
+store/run별 누락 frontier 해시, 관측 순서 해시, 1부터 시작하는 overlap 위치,
+미해결 사유를 저장한다. 로그와 일반 배치 보고서에는 해시 원문, 리뷰 ID 원문,
+작성자나 credential을 넣지 않는다. journal 변경은 새 로컬 테이블에 한정되며
+운영 DB migration은 필요하지 않다.

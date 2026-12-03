@@ -18,7 +18,7 @@ import local_review_profile_probe as probe
 import local_review_batch as discovery
 import local_review_append_pilot as pilot
 import scraper as production
-from review_incremental_boundary import observed_frontier_prefix, observed_frontier_summary
+from review_incremental_boundary import observed_frontier_summary
 
 
 def run_store(context, config, task, commit, run_id, *, mode="recent", recent_limit=100, max_body_batches=4, deadline=None, verify_receipts=False, daily_only=False):
@@ -33,7 +33,8 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
         store = probe.verified_db_store(config, key)
         root = Path(os.environ["LOCALAPPDATA"])/"SVReviewMaster"
         journal_path = root/"review-source-requests.sqlite3"
-        writer = pilot.SourceWriter(config,store,journal_path,commit=commit,run_id=run_id,deadline=deadline,verify_receipts=verify_receipts)
+        writer = pilot.SourceWriter(config,store,journal_path,commit=commit,run_id=run_id,deadline=deadline,
+                                    verify_receipts=verify_receipts,defer_history=daily_only)
         try:
             bootstrap=mode=="bootstrap"
             if bootstrap and (writer.daily_frontier is not None or writer.baseline is not None):
@@ -44,7 +45,9 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                             historical_backlog=len(writer.journal.backlog(store['id'])),
                             historical_coverage_unknown=(writer.daily_frontier or {}).get('unknown_history',True))
             missing_frontier=daily_only and writer.daily_frontier is None and writer.baseline is None
+            daily_discovery = False
             def stream(page, reviews, *, recent_verified=None, full_feed_verified=False):
+                nonlocal daily_discovery
                 incremental = mode in {"recent","bootstrap"} if recent_verified is None else recent_verified
                 if bootstrap and recent_verified is not True and not full_feed_verified:
                     raise ValueError("BOOTSTRAP_NEWEST_NOT_VERIFIED")
@@ -52,7 +55,8 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                     # Entire small feed is verified independently of sorting;
                     # use normal acceptance without historical-prefix deferral.
                     return writer.collect_window(page,reviews,key,recent=True)
-                state=writer.collect_window(page,reviews,key,recent=incremental,
+                daily_discovery = daily_only and incremental and not missing_frontier
+                state=writer.collect_window(page,reviews,key,recent=incremental, daily=daily_discovery,
                                             head_limit=pilot.MIN_OVERLAP if bootstrap else None)
                 if bootstrap and state["observed"]>=pilot.MIN_OVERLAP:
                     state.update(boundary_reached=True,boundary_kind="bootstrap")
@@ -79,9 +83,12 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
             small_seed=(bootstrap and all(h in writer.known or writer.held.get(h) in legacy_holds for h in writer.observed))
             small_ready=(small_complete and finished and not uncertain
                          and (not small_new_unresolved or (writer.small_feed is None and small_seed)))
+            if daily_discovery:
+                writer.checkpoint_daily(report.get('stop_reason') or report['status'])
             progress = writer.save_progress(newest_verified=newest and not small_complete,complete=complete,
                                             finished=bootstrap_ready if bootstrap else finished,
                                             small_feed_save=small_ready,
+                                            daily=daily_discovery,
                                             bounded_stop=report.get("status")=="COLLECTION_TIME_BUDGET")
             if not progress:
                 progress=dict(backfill_pass_kind='RECONCILE' if writer.backfill_previous['reconcile_next'] else 'ADVANCE',
@@ -91,20 +98,19 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                               historical_coverage_unknown=(writer.daily_frontier or {}).get('unknown_history',not complete),
                               observed_frontier_saved=False)
             advanced = False if bootstrap or small_complete else writer.finish(writer.observed,newest_verified=newest and finished,complete=complete)
-            prior_head = ((writer.daily_frontier or {}).get('head') if writer.frontier_reached()
-                          else (writer.baseline or {}).get('head')) or []
             reached = newest and (writer.frontier_reached() or boundary_reached)
-            prefix = writer.observed[:writer.observed.index(prior_head[0])] if reached and prior_head else writer.observed
-            # A reobserved local head may move between sessions. Include every
-            # new ID through its last member, not only IDs before the old anchor.
-            local_prefix=observed_frontier_prefix((writer.daily_frontier or {}).get('head'),writer.observed)
-            if reached and local_prefix is not None:
-                prefix=local_prefix
-            daily_unresolved = sum(h not in writer.known for h in prefix)
+            if daily_discovery:
+                prefix = writer.daily_candidates
+            else:
+                prefix = writer.frontier_prefix() if reached else None
+                if prefix is None:
+                    head = (writer.baseline or {}).get('head')
+                    prefix = writer.observed[:writer.observed.index(head[0])] if boundary_reached else writer.observed
+            daily_unresolved = None if prefix is None else sum(h not in writer.known for h in prefix)
             if small_complete:
                 daily_unresolved=small_new_unresolved
             uncertain = bool(writer.journal.pending_requests(store['id']))
-            daily_complete = mode=="recent" and finished and (reached or small_complete) and not daily_unresolved and not uncertain
+            daily_complete = mode=="recent" and finished and (reached or small_complete) and daily_unresolved == 0 and not uncertain
             counts = dict(writer.outcomes)
             status = ("DRY_RUN" if not commit else
                       "DAILY_COMPLETE" if daily_complete else
@@ -135,6 +141,7 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                 held_reasons=dict(Counter(writer.held.values())),
                 daily_frontier_reached=reached, daily_status="NOT_CHECKED" if status=='BASELINE_REQUIRED' else "COMPLETED" if daily_complete else "PARTIAL",
                 daily_frontier_overlap=observed_frontier_summary((writer.daily_frontier or {}).get('head'),writer.observed),
+                daily_boundary_kind=writer.daily_boundary_kind,
                 daily_unresolved=daily_unresolved, **progress,
                 elapsed_scroll_seconds=report.get("elapsed_scroll_seconds"), full_coverage_verified=False)
         finally:
