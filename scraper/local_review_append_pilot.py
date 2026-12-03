@@ -19,8 +19,8 @@ import scraper as production
 from review_append_preflight import build_append_preview
 from review_source_attempt_journal import AttemptJournal
 from review_source_identity import valid_hash
-from review_incremental_boundary import (preview_boundary, MIN_OVERLAP, RECOVERY_WINDOW,
-                                         observed_frontier_prefix, recovery_frontier_prefix)
+from review_incremental_boundary import (preview_boundary, MIN_OVERLAP,
+                                         daily_overlap, observed_frontier_prefix)
 from review_incremental_baseline import committed_baseline
 from review_source_reconcile import legacy_target
 
@@ -61,7 +61,7 @@ def acceptance_rejection(raw, evidence):
 class SourceWriter:
     """Actual append path: atomic source links/rows/receipts, durable retries."""
     def __init__(self, config, store, journal_path, *, commit, run_id=None, deadline=None,
-                 verify_receipts=False, defer_history=False):
+                 verify_receipts=False, defer_history=False, initial_history=False):
         self.store, self.commit, self.run_id = store, commit, run_id
         self.deadline=deadline
         self.journal = AttemptJournal(journal_path)
@@ -73,13 +73,15 @@ class SourceWriter:
         try:
             if config is not None:
                 self.journal.bind_backend(config[0])
+            if initial_history:
+                self.prepare_initial_history()
             if verify_receipts:
                 self.reconcile_store_receipts()
             self.recover()
             self.history = None if defer_history else self.load_history()
-            self.links = self.read_rows('review_source_links', 'source_hash,review_id', 'source_hash.asc')
-            self.known = {row['source_hash'] for row in self.links}
-            self.linked_rows = {row['review_id'] for row in self.links}
+            links = self.read_rows('review_source_links', 'source_hash,review_id', 'source_hash.asc')
+            self.known = {row['source_hash'] for row in links}
+            self.linked_rows = {row['review_id'] for row in links}
             bases = self.read_rows('review_source_baselines', 'generation,head', 'store_id.asc')
             if len(bases) > 1:
                 raise ValueError('SOURCE_BASELINE_INVALID')
@@ -95,17 +97,17 @@ class SourceWriter:
         self.daily_candidates = None
         self.partial_candidates = None
         self.daily_boundary_kind = None
-        self.recovery_observation = None
-        self.recovery_confirmed = None
-        self.seed_observation = None
-        self.seed_evidence = None
+        self.daily_boundary = None
+        self.daily_holds = set(self.journal.daily_candidates(self.store['id'])) - self.known
+        self.historical_ids = set(self.journal.backlog(self.store['id']))
+        self.excluded_historical = set()
         self.backfill_previous = self.journal.backfill_progress(store['id'])
         self.backfill_deferred = set(self.journal.backlog(store['id'])) if not self.backfill_previous['reconcile_next'] else set()
         self.backfill_active = False
         self.deferred_seen = set()
 
     def collect_window(self, page, reviews, store_key, *, recent, head_limit=None, daily=False,
-                       partial_append=False):
+                       partial_append=False, complete_feed=False):
         if partial_append and not (daily and recent):
             raise ValueError('PARTIAL_APPEND_REQUIRES_VERIFIED_DAILY_WINDOW')
         probe.check_collection_deadline(self.deadline)
@@ -128,14 +130,22 @@ class SourceWriter:
         scope = None
         if daily:
             self.observed = [production.hash_google_source_review_id(self.store['id'], identity) for identity in ids]
-            self.daily_candidates = self.find_daily_boundary(page, reviews, store_key)
+            if complete_feed:
+                prior = set((self.small_feed or {}).get('ids', [])) | set(self.prior_daily_head())
+                self.daily_candidates = [h for h in self.observed if h not in prior]
+            else:
+                self.daily_candidates = self.find_daily_boundary(page, reviews, store_key)
             if self.daily_candidates is None and partial_append:
                 self.partial_candidates = self.verified_partial_prefix(page, reviews, store_key)
             candidates = self.daily_candidates if self.daily_candidates is not None else self.partial_candidates
             self.checkpoint_daily('VERIFYING_CANDIDATES' if candidates is not None else 'DISCOVERING_BOUNDARY')
             if candidates is None:
                 return dict(observed=len(ids), boundary_reached=False)
-            scope = set(candidates)
+            scope = set(candidates) | (self.daily_holds & set(self.observed))
+            self.excluded_historical.update(scope & self.historical_ids)
+            scope.difference_update(self.historical_ids)
+            candidates = list(scope)
+            self.record_daily_scope(candidates)
         else:
             for identity in fresh:
                 self.observed.append(production.hash_google_source_review_id(self.store['id'], identity))
@@ -176,8 +186,10 @@ class SourceWriter:
             actual_meta = {r['source_id']:(r['author'],r['rating'],r['date_label']) for r in after}
             if set(original_meta) != chosen or original_meta != actual_meta:
                 raise ValueError('STREAM_METADATA_CHANGED')
-            if partial and not self.verified_visible_order(page, reviews, store_key, MIN_OVERLAP):
-                raise ValueError('PARTIAL_PREFIX_CHANGED')
+            if daily and not complete_feed:
+                depth = MIN_OVERLAP if partial else max(MIN_OVERLAP,self.daily_boundary['end'])
+                if not self.verified_visible_order(page, reviews, store_key, depth, require_date_contrast=partial):
+                    raise ValueError('DAILY_PREFIX_CHANGED')
             if partial and audit.get('time_budget_reached'):
                 # An unprocessed card has no failed audit. Keep it unresolved
                 # while still committing evidence verified earlier in this chunk.
@@ -185,53 +197,36 @@ class SourceWriter:
                 if not after:
                     break
             probe.check_collection_deadline(self.deadline)
-            self.append(after,evidence)
+            self.append(after,evidence,daily=daily)
             if partial and audit.get('time_budget_reached'):
                 break
         self.raw_seen.update(fresh)
+        if daily:
+            self.record_daily_scope(candidates)
         boundary = self.daily_candidates is not None if daily else recent and (
             self.boundary(self.observed) or self.frontier_reached())
-        if daily and boundary:
-            self.capture_recovery_seed(page, reviews, store_key)
         kind = self.daily_boundary_kind if daily else 'committed' if self.boundary(self.observed) else 'observed_with_backlog'
         return dict(observed=len(self.observed), committed=sum(h in self.known for h in self.observed),
                     unresolved=sum(h not in self.known for h in self.observed),
-                    boundary_reached=boundary, boundary_kind=kind,
-                    seed_recovery_tail=(daily and boundary and len(self.observed) < RECOVERY_WINDOW
-                                        and all(h in self.known for h in self.observed)))
+                    boundary_reached=boundary, boundary_kind=kind)
 
-    def capture_recovery_seed(self, page, reviews, store_key):
-        observation = self.observed[:RECOVERY_WINDOW]
-        if self.seed_observation == observation:
-            return
-        self.seed_observation = None
-        if len(observation) != RECOVERY_WINDOW or not set(observation).issubset(self.known):
-            return
-        if self.deadline is not None and self.deadline - time.monotonic() < 8:
-            return
-        wanted = set(observation)
-        receipts = self.journal.confirmed_source_links(self.store['id'])
-        matched = {row['source_hash'] for row in self.links if row['source_hash'] in wanted
-                   and (row['source_hash'], row['review_id']) in receipts}
-        self.seed_evidence = dict(ordered_ids=len(observation), confirmed_links=len(matched), stable_reads=0)
-        if matched != wanted or not self.verified_visible_order(page, reviews, store_key, RECOVERY_WINDOW):
-            return
-        self.seed_evidence['stable_reads'] = 1
-        page.wait_for_timeout(1800)
-        probe.check_collection_deadline(self.deadline)
-        if self.verified_visible_order(page, reviews, store_key, RECOVERY_WINDOW):
-            self.seed_evidence['stable_reads'] = 2
-            self.seed_observation = observation
+    def record_daily_scope(self, candidates):
+        self.daily_holds = (self.daily_holds | set(candidates)) - self.known
+        if self.commit:
+            self.journal.record_daily_candidates(self.store['id'], candidates, self.known, self.held)
 
-    def verified_visible_order(self, page, reviews, store_key, depth):
+    def verified_visible_order(self, page, reviews, store_key, depth, *, require_date_contrast=True):
         if probe.blocked(page):
             raise ValueError('ACCESS_RESTRICTED_STOPPED')
         if not probe.same_place(page.url, store_key) or not probe.selected(reviews):
             raise ValueError('STREAM_CONTEXT_LOST')
         sample, labels = probe.ordered_date_sample(page, limit=depth)
         expected = [hashlib.sha256(identity.encode()).hexdigest() for identity in self.previous_order[:depth]]
-        return (len(expected) == len(labels) == depth and sample == expected
-                and probe.displayed_age_evidence(labels)['displayed_order_consistent'])
+        if len(expected) != depth or len(labels) != depth or sample != expected:
+            return False
+        dated_sample = labels if len(labels)<=2*MIN_OVERLAP else labels[:MIN_OVERLAP]+labels[-MIN_OVERLAP:]
+        dates = probe.displayed_age_evidence(dated_sample)
+        return dates['displayed_order_consistent'] if require_date_contrast else not dates['clear_inversions']
 
     def verified_partial_prefix(self, page, reviews, store_key):
         if len(self.observed) < MIN_OVERLAP or not self.verified_visible_order(page, reviews, store_key, MIN_OVERLAP):
@@ -241,57 +236,51 @@ class SourceWriter:
         if not self.verified_visible_order(page, reviews, store_key, MIN_OVERLAP):
             return None
         head = (self.daily_frontier or self.baseline or {}).get('head', [])
-        historical = set(self.journal.backlog(self.store['id']))
-        excluded = self.known | set(head) | historical
+        excluded = self.known | set(head) | self.historical_ids
         return [h for h in self.observed[:MIN_OVERLAP] if h not in excluded]
 
+    def prior_daily_head(self):
+        return ((self.daily_frontier or self.baseline or {}).get('head') or [])[:MIN_OVERLAP]
+
     def find_daily_boundary(self, page, reviews, store_key):
-        prefix = self.frontier_prefix()
-        if prefix is not None:
-            self.daily_boundary_kind = 'observed_with_backlog'
-            return prefix
-        if self.boundary(self.observed):
-            self.daily_boundary_kind = 'committed'
-            return self.observed[:self.observed.index(self.baseline['head'][0])]
-        if not self.daily_frontier:
+        self.daily_boundary = daily_overlap(self.prior_daily_head(), self.observed, self.known)
+        if self.daily_boundary is None:
+            self.daily_boundary_kind = None
             return None
-        if self.recovery_confirmed is None:
-            self.recovery_observation = self.journal.frontier_observation(
-                self.store['id'], self.daily_frontier['generation'])
-            self.recovery_confirmed = set()
-            if self.recovery_observation:
-                receipts = self.journal.confirmed_source_links(self.store['id'])
-                self.recovery_confirmed = {row['source_hash'] for row in self.links
-                                           if (row['source_hash'], row['review_id']) in receipts}
-        prefix = recovery_frontier_prefix(self.daily_frontier['head'], self.recovery_observation,
-                                          self.observed, self.recovery_confirmed & self.known)
-        if prefix is None:
+        depth = max(MIN_OVERLAP, self.daily_boundary['end'])
+        if not self.verified_visible_order(page, reviews, store_key, depth, require_date_contrast=False):
+            self.daily_boundary_kind = None
             return None
-        if self.daily_boundary_kind != 'recovered':
-            # Independently re-read the same visible prefix before authorizing
-            # any body work. The probe also checks sort/context at final flush.
+        if self.daily_boundary_kind is None:
             page.wait_for_timeout(1800)
             probe.check_collection_deadline(self.deadline)
-            current = page.locator('.jftiEf').evaluate_all(
-                "cards => cards.map(c => c.getAttribute('data-review-id'))")
-            if current != self.previous_order:
+            if not self.verified_visible_order(page, reviews, store_key, depth, require_date_contrast=False):
                 return None
-            tail_end = self.observed.index(self.recovery_observation[-1]) + 1
-            if not self.verified_visible_order(page, reviews, store_key, tail_end):
-                return None
-        self.daily_boundary_kind = 'recovered'
-        return prefix
+        self.daily_boundary_kind = 'verified_recent_overlap'
+        return self.daily_boundary['candidates']
+
+    def prepare_initial_history(self):
+        store_id = self.store['id']
+        state = self.journal.initial_history_state(store_id)
+        if state is True:
+            raise ValueError('INITIAL_HISTORY_ALREADY_COMPLETE')
+        if state is False:
+            return
+        initial_history_eligible(store_id, self.journal.path, self.config[0] if self.config else None)
+        if self.commit:
+            self.journal.start_initial_history(store_id)
 
     def checkpoint_daily(self, status):
         if not self.commit or self.run_id is None or not self.observed:
             return
-        head = (self.daily_frontier or {}).get('head', [])
+        head = self.prior_daily_head()
         positions = {h: i + 1 for i, h in enumerate(self.observed)}
         backlog = self.journal.backlog(self.store['id'])
         scope = set(self.daily_candidates or self.partial_candidates or [])
         self.journal.save_frontier_checkpoint(self.store['id'], self.run_id, dict(
             status=status, prior_generation=(self.daily_frontier or {}).get('generation'),
             boundary_kind=self.daily_boundary_kind, partial_prefix_hashes=self.partial_candidates,
+            unresolved_daily_hashes=sorted(self.daily_holds),
             missing_frontier_hashes=[h for h in head if h not in positions],
             ordered_observed_hashes=self.observed, overlap_positions=[positions.get(h) for h in head],
             unresolved_reasons={h:self.held.get(h) or backlog.get(h) or (
@@ -303,17 +292,20 @@ class SourceWriter:
         return observed_frontier_prefix(frontier['head'], self.observed) if frontier else None
 
     def frontier_reached(self):
-        return self.frontier_prefix() is not None or getattr(self, 'daily_boundary_kind', None) == 'recovered'
+        return self.frontier_prefix() is not None or getattr(self, 'daily_boundary_kind', None) == 'verified_recent_overlap'
 
     def save_progress(self, *, newest_verified=False, complete=False, finished=False, bounded_stop=False,
                       small_feed_save=False, daily=False):
         if not self.commit:
             return {}
         frontier=getattr(self,'daily_frontier',None)
-        reached=self.frontier_reached() or self.boundary(self.observed)
+        reached = self.daily_candidates is not None if daily else self.frontier_reached() or self.boundary(self.observed)
         prefix = self.daily_candidates if daily else self.frontier_prefix()
-        resolved_prefix = (prefix is not None or not daily) and all(h in self.known for h in (prefix or []))
-        advance=(finished and newest_verified and len(self.observed)>=MIN_OVERLAP
+        resolved_prefix = ((prefix is not None and not self.daily_holds) if daily
+                           else all(h in self.known for h in (prefix or [])))
+        # Never stamp unaudited cards after the stopping point into the next head.
+        head_covered = not daily or set(self.observed[:MIN_OVERLAP]).issubset(self.known | self.historical_ids | set(self.prior_daily_head()))
+        advance=(finished and newest_verified and len(self.observed)>=MIN_OVERLAP and head_covered
                  and not self.journal.pending_requests(self.store['id'])
                  and resolved_prefix
                  and (complete or reached or (frontier is None and self.baseline is None)))
@@ -321,22 +313,20 @@ class SourceWriter:
             self.journal.record_backfill_progress(self.store['id'],self.backfill_previous,len(self.observed),
                 reconcile_next=not self.backfill_previous['reconcile_next'] and
                     (complete or len(self.observed)<=self.backfill_previous['max_observed']))
-        observation = self.observed[:RECOVERY_WINDOW]
-        seed = bool(daily and advance and getattr(self, 'seed_observation', None) == observation)
-        # Save verified head evidence, but only queue audited daily candidates
-        # in the backlog. Unclassified scan IDs remain in the protected log.
-        progress_ids = self.observed if advance or not daily else (prefix or self.partial_candidates or list(self.held))
-        self.journal.record_progress(self.store['id'],progress_ids,self.known,self.held,
+        # A daily observation changes the frontier, not historical coverage.
+        self.journal.record_progress(self.store['id'],self.observed,self.known,self.held,
             frontier_generation=(frontier['generation'] if frontier else 0) if advance else None,
-            frontier_observation=observation if seed else None,
             small_feed_generation=((self.small_feed or {}).get('generation',0)) if small_feed_save else None,
-            unknown_history=None if daily and not advance else not complete and (not reached or not frontier or frontier['unknown_history']))
+            track_history=not daily,
+            unknown_history=(frontier['unknown_history'] if advance and frontier else True) if daily and advance
+                            else None if daily else not complete and (not reached or not frontier or frontier['unknown_history']))
         return dict(backfill_pass_kind='RECONCILE' if self.backfill_previous['reconcile_next'] else 'ADVANCE',
                     deferred_historical=len(self.deferred_seen),
                     backfill_max_observed=self.journal.backfill_progress(self.store['id'])['max_observed'],
                     historical_backlog=len(self.journal.backlog(self.store['id'])),
                     historical_coverage_unknown=(self.journal.frontier(self.store['id']) or {}).get('unknown_history',not complete),
-                    observed_frontier_saved=advance, secondary_frontier_seeded=seed)
+                    observed_frontier_saved=advance,
+                    frontier_hold_reason='UNCHECKED_AFTER_BOUNDARY' if daily and reached and not head_covered else None)
 
     def read_rows(self, table, columns, order):
         rows = []
@@ -466,11 +456,12 @@ class SourceWriter:
                 accepted.append(item)
         return accepted
 
-    def append(self, records, evidence):
+    def append(self, records, evidence, *, daily=False):
         items = self.plan(records, evidence)
         if not self.commit:
             return dict(status='DRY_RUN', ready=len(items), held=len(self.held))
-        self.journal.record_progress(self.store['id'],list(self.held),self.known,self.held)
+        if not daily:
+            self.journal.record_progress(self.store['id'],list(self.held),self.known,self.held)
         for offset in range(0,len(items),250):
             result = self.request(dict(p_operation_id=str(uuid4()), p_store_id=self.store['id'],
                                        p_items=items[offset:offset+250], p_finalize=None))
@@ -482,9 +473,9 @@ class SourceWriter:
                 else:
                     self.known.add(source)
                     self.linked_rows.add(outcome['review_id'])
-                    self.links.append(dict(source_hash=source, review_id=outcome['review_id']))
                     self.held.pop(source, None)
-        self.journal.record_progress(self.store['id'],list(self.held),self.known,self.held)
+        if not daily:
+            self.journal.record_progress(self.store['id'],list(self.held),self.known,self.held)
         return dict(status='APPEND_CONFIRMED', held=len(self.held))
 
     def boundary(self, observed):
@@ -503,6 +494,37 @@ class SourceWriter:
                        p_finalize=dict(generation=self.baseline['generation'] if self.baseline else 0,
                            observed=observed, newest_verified=True, resolved=True, initial_complete=complete))
         return self.request(request)['boundary_advanced']
+
+
+def initial_history_eligible(store_id, journal_path, backend):
+    """Check one exact registered store before any onboarding session starts."""
+    from contextlib import closing
+    import sqlite3
+
+    if journal_path.is_file():
+        with closing(sqlite3.connect(journal_path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if backend is not None and 'source_backend' in tables:
+                saved = db.execute('SELECT identity FROM source_backend WHERE singleton=1').fetchone()
+                if saved and saved[0]!=backend:
+                    raise ValueError('JOURNAL_BACKEND_MISMATCH')
+            if 'initial_review_collection' in tables:
+                state = db.execute('SELECT completed FROM initial_review_collection WHERE store_id=?',(store_id,)).fetchone()
+                if state is not None:
+                    if state[0]:
+                        raise ValueError('INITIAL_HISTORY_ALREADY_COMPLETE')
+                    return
+            old_evidence = ('daily_frontiers','small_feed_observations','backfill_progress','historical_backlog',
+                            'daily_review_candidates','source_requests','attempts')
+            if any(table in tables and db.execute(f'SELECT 1 FROM {table} WHERE store_id=? LIMIT 1',(store_id,)).fetchone()
+                   for table in old_evidence):
+                raise ValueError('INITIAL_HISTORY_EXISTING_STORE')
+    for table, column in (('reviews','id'),('review_source_baselines','generation'),('review_source_links','source_hash')):
+        rows = production.supabase_request('GET',table,query={'store_id':'eq.'+store_id,'select':column,'limit':'1'})
+        if not isinstance(rows,list):
+            raise ValueError('INITIAL_HISTORY_ELIGIBILITY_UNVERIFIED')
+        if rows:
+            raise ValueError('INITIAL_HISTORY_EXISTING_STORE')
 
 
 def backend_config(target):
@@ -673,8 +695,8 @@ def main():
     if os.name != "nt":
         print("WINDOWS_ONLY")
         return 2
-    if args.commit and os.environ.get("SV_REVIEW_PILOT_EXCLUSIVE") != "1":
-        print("PILOT_EXCLUSIVE_WINDOW_REQUIRED")
+    if args.commit:
+        print("PILOT_WRITES_RETIRED_USE_REGISTERED_BATCH")
         return 2
     config = backend_config(args.target_url)
     store = probe.verified_db_store(config, args.store)

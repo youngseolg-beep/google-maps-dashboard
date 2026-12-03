@@ -1997,13 +1997,6 @@ def coverage_status(count, expected, blocked=False):
 MAX_EXPECTED_COUNT = 10000
 MAX_COUNT_ROUNDS = 5000
 MAX_COUNT_SECONDS = 10800
-RECOVERY_SEED_MAX_SCROLLS = 6
-
-
-def recovery_seed_scroll_allowed(requested, attempts, remaining_seconds, observed, expected):
-    return (requested and attempts < RECOVERY_SEED_MAX_SCROLLS
-            and (remaining_seconds is None or remaining_seconds >= 15)
-            and (expected is None or observed < expected))
 
 
 def scaled_count_budget(total, rounds, seconds, enabled=False):
@@ -2040,7 +2033,7 @@ def maps_language_url(url, language):
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(query), p.fragment))
 
 
-def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False, allow_bounded_full_feed=True, stream_discovery_deadline=None):
+def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False, allow_bounded_full_feed=True, stream_discovery_deadline=None, prefer_full_feed=False):
     report = {"status": "NOT_STARTED", "phase": "select_startup_tab",
               "overview_selected": False,
               "reviews_selected": False, "initial_unique": 0,
@@ -2310,7 +2303,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
         if daily_without_frontier and not full_feed_eligible:
             report.update(status='BASELINE_REQUIRED',reason='DAILY_FRONTIER_BOOTSTRAP_REQUIRED')
             return report
-        if daily_without_frontier and full_feed_eligible:
+        if (daily_without_frontier or prefer_full_feed) and full_feed_eligible:
             small_feed=True
         if recent_limit is not None or stream_recent:
             report["newest_sort_evidence"]=[]
@@ -2495,9 +2488,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
         check_collection_deadline(deadline)
         report["phase"] = "scroll_review_pane"
         max_rounds = count_round_limit if expected_total is not None else 8
-        recovery_seed_scrolls = 0
         for i in range(1, max_rounds + 1):
-            seed_tail = False
             check_collection_deadline(deadline)
             if blocked(page):
                 report["status"] = "ACCESS_RESTRICTED_STOPPED"
@@ -2520,15 +2511,10 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         count_round_limit,count_second_limit=fallback_limits
                 state = stream(page, reviews, recent_verified=stream_recent and not fallback_backfill)
                 report['stream'] = state
-                seed_tail = recovery_seed_scroll_allowed(state.get('seed_recovery_tail'), recovery_seed_scrolls,
-                    None if deadline is None else deadline - time.monotonic(), len(seen), expected_total)
-                if state['boundary_reached'] and seed_tail:
-                    recovery_seed_scrolls += 1
-                    report['recovery_seed_scrolls'] = recovery_seed_scrolls
-                elif state['boundary_reached'] and not fallback_backfill:
-                    report['stop_reason'] = ('FRONTIER_BOOTSTRAP_HEAD_REACHED' if state.get('boundary_kind')=='bootstrap'
-                                             else 'COMMITTED_BOUNDARY_REACHED' if state.get('boundary_kind','committed')=='committed'
-                                             else 'RECOVERY_FRONTIER_REACHED' if state.get('boundary_kind')=='recovered'
+                if state['boundary_reached'] and not fallback_backfill:
+                    kind=state.get('boundary_kind','committed')
+                    report['stop_reason'] = ('FRONTIER_BOOTSTRAP_HEAD_REACHED' if kind=='bootstrap'
+                                             else 'COMMITTED_BOUNDARY_REACHED' if kind=='committed'
                                              else 'OBSERVED_FRONTIER_REACHED')
                     break
                 elif (stream_discovery_deadline is not None and not fallback_backfill
@@ -2614,7 +2600,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             elif fresh_depth_status(report["initial_unique"], len(seen)) == "REVIEW_DEPTH_VERIFIED":
                 break
             idle = 0 if advanced else idle + 1
-            if not seed_tail and idle >= (4 if expected_total is not None else 3):
+            if idle >= (4 if expected_total is not None else 3):
                 if expected_total is not None:
                     evidence = initial_card_evidence(page)
                     event = {"round": i, "unique": len(seen), "geometry": geometry,

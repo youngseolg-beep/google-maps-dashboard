@@ -5,7 +5,8 @@ HASH = re.compile(r"[0-9a-f]{64}")
 MIN_OVERLAP = 30
 RECOVERY_TAIL = 10
 RECOVERY_WINDOW = MIN_OVERLAP + RECOVERY_TAIL
-RECOVERY_SCAN_LIMIT = 90
+DAILY_MIN_OVERLAP = 20
+DAILY_MIN_LINKED_TAIL = 5
 MAX_WINDOW = 10000  # Same hard bound as the live Maps scan.
 
 
@@ -38,30 +39,27 @@ def observed_frontier_reached(head, observed):
     return observed_frontier_prefix(head, observed) is not None
 
 
-def recovery_frontier_prefix(head, prior, observed, confirmed):
-    """Return candidate IDs only when an independent saved tail closes the gap."""
-    if (not valid_sequence(head) or len(head) != MIN_OVERLAP
-            or not valid_sequence(prior) or len(prior) != RECOVERY_WINDOW
-            or prior[:MIN_OVERLAP] != head or not valid_sequence(observed)):
+def daily_overlap(head, observed, linked):
+    """A stable Newest prefix can bridge absent prior IDs without a second frontier.
+
+    Require broad overlap with the previous observation and current, persisted
+    source links deep in that same window. The full observed prefix through
+    the last match is eligible for candidate auditing, including interleaved IDs.
+    """
+    if not valid_sequence(head) or len(head) < MIN_OVERLAP or not valid_sequence(observed):
         return None
-    visible = observed[:RECOVERY_SCAN_LIMIT]
-    missing = set(head).difference(observed)
-    if len(missing) != 1:
+    head = head[:MIN_OVERLAP]
+    prior = set(head)
+    positions = [i for i, source in enumerate(observed) if source in prior]
+    linked_tail = len(set(head[-RECOVERY_TAIL:]).intersection(observed, linked))
+    if len(observed) < MIN_OVERLAP or len(positions) < DAILY_MIN_OVERLAP or linked_tail < DAILY_MIN_LINKED_TAIL:
         return None
-    tail = prior[MIN_OVERLAP:]
-    if not missing.union(tail).issubset(confirmed) or tail[0] not in visible:
-        return None
-    start = visible.index(tail[0])
-    end = start + RECOVERY_TAIL
-    if visible[start:end] != tail:
-        return None
-    primary = set(head)
-    if [h for h in visible[:start] if h in primary] != [h for h in head if h not in missing]:
-        return None
-    return [h for h in visible[:start] if h not in primary]
+    end = positions[-1] + 1
+    return dict(end=end, matched=len(positions), linked_tail=linked_tail,
+                candidates=[source for source in observed[:end] if source not in prior])
 
 
-def observed_frontier_summary(head, observed):
+def observed_frontier_summary(head, observed, *, daily_boundary=None):
     """Aggregate overlap diagnostics only; no source IDs or review content."""
     if not valid_sequence(head) or len(head)!=MIN_OVERLAP or not valid_sequence(observed):
         return dict(status='INVALID_OR_MISSING_FRONTIER', matched=0, required=MIN_OVERLAP)
@@ -69,6 +67,11 @@ def observed_frontier_summary(head, observed):
     matched=[h for h in head if h in positions]
     prefix=observed_frontier_prefix(head,observed)
     ordered=(prefix is not None and observed[positions[head[0]]:positions[head[0]]+MIN_OVERLAP]==head)
+    if daily_boundary is not None:
+        return dict(status='VERIFIED_RECENT_OVERLAP', matched=daily_boundary['matched'],
+                    required=DAILY_MIN_OVERLAP, linked_tail=daily_boundary['linked_tail'],
+                    required_linked_tail=DAILY_MIN_LINKED_TAIL, observed_through=daily_boundary['end'],
+                    new_prefix=len(daily_boundary['candidates']))
     return dict(status='COMPLETE_ORDERED_OVERLAP' if ordered else
                 'COMPLETE_REORDERED_OVERLAP' if prefix is not None else 'INCOMPLETE_OVERLAP',
                 matched=len(matched),required=MIN_OVERLAP,

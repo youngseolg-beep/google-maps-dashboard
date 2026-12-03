@@ -73,6 +73,8 @@ class AttemptJournal:
             self.db.execute('CREATE TABLE IF NOT EXISTS small_feed_observations (store_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,ids TEXT NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS daily_frontier_observations (store_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,observation BLOB NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS daily_frontier_checkpoints (store_id TEXT NOT NULL,run_id INTEGER NOT NULL,evidence BLOB NOT NULL,PRIMARY KEY(store_id,run_id))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS daily_review_candidates (store_id TEXT NOT NULL,source_hash TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(store_id,source_hash))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS initial_review_collection (store_id TEXT PRIMARY KEY,completed INTEGER NOT NULL CHECK(completed IN (0,1)))')
 
     def close(self):
         self.db.close()
@@ -105,6 +107,32 @@ class AttemptJournal:
                     confirmed.add((item['source_hash'], item['review_id']))
         return confirmed
 
+    def daily_candidates(self, store_id):
+        return dict(self.db.execute('SELECT source_hash,reason FROM daily_review_candidates WHERE store_id=?',
+                                    (store_id,)))
+
+    def record_daily_candidates(self, store_id, candidates, known, held):
+        with self.db:
+            for source in self.daily_candidates(store_id).keys() & known:
+                self.db.execute('DELETE FROM daily_review_candidates WHERE store_id=? AND source_hash=?',
+                                (store_id,source))
+            for source in set(candidates)-known:
+                self.db.execute('INSERT INTO daily_review_candidates VALUES (?,?,?) '
+                                'ON CONFLICT(store_id,source_hash) DO UPDATE SET reason=excluded.reason WHERE ? IS NOT NULL',
+                                (store_id,source,held.get(source,'capture_unresolved'),held.get(source)))
+
+    def initial_history_state(self, store_id):
+        row = self.db.execute('SELECT completed FROM initial_review_collection WHERE store_id=?',(store_id,)).fetchone()
+        return bool(row[0]) if row else None
+
+    def start_initial_history(self, store_id):
+        with self.db:
+            self.db.execute('INSERT INTO initial_review_collection VALUES (?,0)',(store_id,))
+
+    def finish_initial_history(self, store_id):
+        with self.db:
+            self.db.execute('UPDATE initial_review_collection SET completed=1 WHERE store_id=?',(store_id,))
+
     def small_feed(self,store_id):
         row=self.db.execute('SELECT generation,ids FROM small_feed_observations WHERE store_id=?',(store_id,)).fetchone()
         if row is None:return None
@@ -116,7 +144,7 @@ class AttemptJournal:
         return dict(generation=row[0],ids=ids)
 
     def record_progress(self, store_id, observed, known, held, *, frontier_generation=None,
-                        unknown_history=None, small_feed_generation=None, frontier_observation=None):
+                        unknown_history=None, small_feed_generation=None, frontier_observation=None, track_history=True):
         """Save observed progress and outstanding IDs atomically, without advancing a DB baseline."""
         if (not valid(store_id,UUID) or len(set(observed))!=len(observed)
                 or any(not valid(h,HEX) for h in observed)):
@@ -136,14 +164,15 @@ class AttemptJournal:
                     raise ValueError('SMALL_FEED_PENDING_REQUEST')
                 self.db.execute('INSERT INTO small_feed_observations VALUES (?,?,?) ON CONFLICT(store_id) DO UPDATE SET generation=excluded.generation,ids=excluded.ids',
                                 (store_id,small_feed_generation+1,json.dumps(observed)))
-            for source in set(self.backlog(store_id)).intersection(known):
-                self.db.execute('DELETE FROM historical_backlog WHERE store_id=? AND source_hash=?',(store_id,source))
-            for source in observed:
-                if source not in known:
-                    reason = held.get(source)
-                    self.db.execute('INSERT INTO historical_backlog VALUES (?,?,?) '
-                                    'ON CONFLICT(store_id,source_hash) DO UPDATE SET reason=excluded.reason WHERE ? IS NOT NULL',
-                                    (store_id,source,reason or 'capture_unresolved',reason))
+            if track_history:
+                for source in set(self.backlog(store_id)).intersection(known):
+                    self.db.execute('DELETE FROM historical_backlog WHERE store_id=? AND source_hash=?',(store_id,source))
+                for source in observed:
+                    if source not in known:
+                        reason = held.get(source)
+                        self.db.execute('INSERT INTO historical_backlog VALUES (?,?,?) '
+                                        'ON CONFLICT(store_id,source_hash) DO UPDATE SET reason=excluded.reason WHERE ? IS NOT NULL',
+                                        (store_id,source,reason or 'capture_unresolved',reason))
             if frontier_generation is not None:
                 if len(observed)<30:
                     raise ValueError('LOCAL_FRONTIER_TOO_SHORT')
@@ -166,8 +195,6 @@ class AttemptJournal:
                     self.db.execute('INSERT INTO daily_frontier_observations VALUES (?,?,?) '
                                     'ON CONFLICT(store_id) DO UPDATE SET generation=excluded.generation,observation=excluded.observation',
                                     (store_id, frontier_generation+1, payload))
-                else:
-                    self.db.execute('DELETE FROM daily_frontier_observations WHERE store_id=?',(store_id,))
             elif unknown_history is not None:
                 self.db.execute('UPDATE daily_frontiers SET unknown_history=? WHERE store_id=?',(int(unknown_history),store_id))
 

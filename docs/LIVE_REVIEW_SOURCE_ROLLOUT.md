@@ -7,6 +7,40 @@ pre-existing production reviews. This fix executes no migration or production
 write. The old single-POST helper remains for existing compatibility
 tests, and is no longer called by either live append entry point.
 
+## Current daily collection policy
+
+Use the scheduled 09:00 KST recent mode with a per-store limit of 180 seconds.
+The crawler verifies the Newest action and ordering for ordinary feeds. It starts
+at the newest visible review, includes unseen IDs interleaved with previous
+observations and stops after a stable overlap. At least 20 IDs from the previous
+30 must reappear. At least five of the older ten must match persisted source links
+for this store. The visible order through the boundary is re-read before processing
+candidates. Displayed totals do not determine the ordinary daily stopping point.
+Previously verified small feeds use a stable full ID set after selecting Newest.
+A full set must match the rechecked feed total and only IDs outside the prior set
+are candidates. A tied small feed can prove coverage without proving sort order.
+
+Do not advance an observation frontier or mark daily complete when the order or
+overlap is uncertain, a recent candidate remains unresolved, or a write receipt
+is pending. Individually verified candidates can still be appended within a
+verified recent prefix when discovery reaches its reserve. The local journal
+tracks unresolved daily candidates separately from historical backlog. IDs already
+recorded in that backlog stay excluded even when they appear inside the recent
+window. Existing
+historical reviews, backlog, and saved secondary evidence remain in place.
+The daily collector neither requires nor seeds a 40-ID secondary frontier.
+
+Historical collection is a one-time onboarding operation. For one exact newly
+registered store, use the approved collector with
+`--mode initial-history --store-name "<registered name>" --plan-only`
+before changing `--plan-only` to `--commit`. The store must have no prior
+review, source link, or collection state. The same operation may resume after
+interruption until the observed feed is covered and writes are confirmed, then
+further attempts are refused. Use `--mode bootstrap` to establish that store's
+daily observation before routine collection. Daily mode refuses collection
+when there is no existing observation or committed baseline. The earlier
+`--mode backfill` examples below are historical records of prior runs.
+
 ## Database approval
 
 For a new environment, review `migrations/20261127_review_source_append.sql` before applying it separately.
