@@ -1206,8 +1206,8 @@ def body_sample_status(metrics):
     return "BODY_SAMPLE_CONTROLS_VERIFIED"
 
 
-def audit_body_sample(page, store_key, reviews, limit=10, deadline=None, *, evidence_sink=None, selected_ids=None):
-    """Bounded ordinary UI check on initially loaded cards, aggregate only."""
+def audit_body_sample(page, store_key, reviews, limit=10, deadline=None, *, evidence_sink=None, selected_ids=None, preserve_displayed=False):
+    """Audit visible customer body; production preserves the English Maps display."""
     cards = page.locator(".jftiEf[data-review-id]")
     initial_ids = cards.evaluate_all("(cards) => cards.map(c => c.getAttribute('data-review-id'))")
     if selected_ids is None:
@@ -1305,33 +1305,35 @@ def audit_body_sample(page, store_key, reviews, limit=10, deadline=None, *, evid
                         metrics["more_remaining"] += 1
                 except Exception:
                     metrics["click_errors"] += 1
-        original, original_count, excluded = body_control(card, ORIGINAL_LABEL)
-        metrics["excluded_nonreview_original"] += excluded
-        if original_count:
-            metrics["original_candidates"] += 1
-            if original is not None:
-                try:
-                    before_original, original_before_fingerprint, _ = body_snapshot(card)
-                    original.click(timeout=2500)
-                    page.wait_for_timeout(350)
-                    if blocked(page) or not same_place(page.url, store_key) or not selected(reviews):
-                        metrics["context_lost"] = True
-                        break
-                    if card.get_attribute("data-review-id") != identity:
-                        metrics["identity_mismatch"] += 1
-                        break
-                    after_original, original_after_fingerprint, _ = body_snapshot(card)
-                    if original_before_fingerprint is not None and original_after_fingerprint is not None and original_before_fingerprint != original_after_fingerprint:
-                        metrics["original_text_changed"] += 1
-                        if after_original == before_original:
-                            metrics["original_same_length_text_changed"] += 1
-                    if after_original != before_original:
-                        metrics["original_length_changed"] += 1
-                    _, remaining, _ = body_control(card, ORIGINAL_LABEL)
-                    if remaining == 0 and after_original > 0:
-                        metrics["original_confirmed"] += 1
-                except Exception:
-                    metrics["click_errors"] += 1
+        original_count = None
+        if not preserve_displayed:
+            original, original_count, excluded = body_control(card, ORIGINAL_LABEL)
+            metrics["excluded_nonreview_original"] += excluded
+            if original_count:
+                metrics["original_candidates"] += 1
+                if original is not None:
+                    try:
+                        before_original, original_before_fingerprint, _ = body_snapshot(card)
+                        original.click(timeout=2500)
+                        page.wait_for_timeout(350)
+                        if blocked(page) or not same_place(page.url, store_key) or not selected(reviews):
+                            metrics["context_lost"] = True
+                            break
+                        if card.get_attribute("data-review-id") != identity:
+                            metrics["identity_mismatch"] += 1
+                            break
+                        after_original, original_after_fingerprint, _ = body_snapshot(card)
+                        if original_before_fingerprint is not None and original_after_fingerprint is not None and original_before_fingerprint != original_after_fingerprint:
+                            metrics["original_text_changed"] += 1
+                            if after_original == before_original:
+                                metrics["original_same_length_text_changed"] += 1
+                        if after_original != before_original:
+                            metrics["original_length_changed"] += 1
+                        _, remaining, _ = body_control(card, ORIGINAL_LABEL)
+                        if remaining == 0 and after_original > 0:
+                            metrics["original_confirmed"] += 1
+                    except Exception:
+                        metrics["click_errors"] += 1
         if card.get_attribute("data-review-id") != identity:
             metrics["identity_mismatch"] += 1
             break
@@ -1340,7 +1342,9 @@ def audit_body_sample(page, store_key, reviews, limit=10, deadline=None, *, evid
             # Recheck current review controls, not owner-response controls.
             # Store only transient ID/body digests, never log or persist them.
             _, final_more, _ = body_control(card,MORE_LABEL)
-            _, final_original, _ = body_control(card,ORIGINAL_LABEL)
+            final_original = None
+            if not preserve_displayed:
+                _, final_original, _ = body_control(card,ORIGINAL_LABEL)
             if blocked(page) or not same_place(page.url,store_key) or not selected(reviews):
                 metrics["context_lost"]=True
                 break
@@ -1354,9 +1358,10 @@ def audit_body_sample(page, store_key, reviews, limit=10, deadline=None, *, evid
             evidence_sink[source]=dict(scope=final_scope, fingerprint=final_fingerprint,
                 more_remaining=final_more, original_remaining=final_original,
                 click_error=metrics["click_errors"]!=errors_before,
-                more_observed=bool(more_count), original_observed=bool(original_count),
+                body_policy='displayed' if preserve_displayed else 'original',
+                more_observed=bool(more_count), original_observed=None if preserve_displayed else bool(original_count),
                 more_verified=(not more_count or metrics["more_control_resolved"]>more_resolved_before),
-                original_verified=(not original_count or metrics["original_confirmed"]>original_confirmed_before))
+                original_verified=None if preserve_displayed else (not original_count or metrics["original_confirmed"]>original_confirmed_before))
             # Positive structural check, repeated after rendering settles. Hidden,
             # empty or unrecognized customer text containers remain held.
             def rating_only_structure():
@@ -1391,9 +1396,9 @@ def audit_body_sample(page, store_key, reviews, limit=10, deadline=None, *, evid
                         !!card.querySelector('.d4r55') && rated;
                 }""")
             current_evidence = evidence_sink[source]
-            if (not final_length and final_more == 0 and final_original == 0
+            if (not final_length and final_more == 0 and (preserve_displayed or final_original == 0)
                     and current_evidence['click_error'] is False
-                    and current_evidence['more_verified'] and current_evidence['original_verified']
+                    and current_evidence['more_verified'] and (preserve_displayed or current_evidence['original_verified'])
                     and rating_only_structure()):
                 page.wait_for_timeout(400)
                 evidence_sink[source]['rating_only_verified'] = (
@@ -1411,6 +1416,7 @@ def audit_body_sample(page, store_key, reviews, limit=10, deadline=None, *, evid
             print("LOCAL_BODY_PROGRESS: " + json.dumps({"processed_cards": metrics["processed_cards"], "target_cards": n}), flush=True)
     metrics["status"] = ("BODY_SAMPLE_TIME_BUDGET_REACHED" if metrics["time_budget_reached"] else body_sample_status(metrics))
     metrics["original_control_evidence"] = (
+        "SKIPPED_BY_DISPLAYED_BODY_POLICY" if preserve_displayed else
         "NOT_OBSERVED" if metrics["original_candidates"] == 0 else
         ("CONTROLS_RESOLVED" if metrics["original_confirmed"] == metrics["original_candidates"]
          else "UNRESOLVED")

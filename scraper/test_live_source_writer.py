@@ -804,6 +804,38 @@ try {
         value['original_remaining']=1
         self.assertEqual(self.planning_writer().plan([raw],proof),[])
 
+    def test_displayed_body_policy_keeps_translation_and_never_checks_original_control(self):
+        for body in ('English translation', 'ภาษาไทย'):
+            with self.subTest(body=body):
+                raw=card('displayed',body=body)
+                page,node,more=Mock(),Mock(),Mock()
+                page.locator.return_value.evaluate_all.return_value=['displayed']
+                page.locator.return_value.nth.return_value=node
+                node.get_attribute.return_value='displayed'
+                opened={'more':True}
+                more.click.side_effect=lambda **kw:opened.update(more=False)
+                def control(card,pattern):
+                    self.assertIs(pattern,pilot.probe.MORE_LABEL)
+                    return (more,1,0) if opened['more'] else (None,0,0)
+                fingerprint=hashlib.sha256(body.encode()).digest()
+                proof={}
+                with patch.object(pilot.probe,'blocked',return_value=False),patch.object(pilot.probe,'same_place',return_value=True), \
+                     patch.object(pilot.probe,'selected',return_value=True),patch.object(pilot.probe,'body_control',side_effect=control), \
+                     patch.object(pilot.probe,'body_snapshot',return_value=(len(body),fingerprint,'PRIMARY')), \
+                     patch.object(pilot.probe,'detail_measure',return_value=1):
+                    metrics=pilot.probe.audit_body_sample(page,'synthetic',Mock(),evidence_sink=proof,preserve_displayed=True)
+                more.click.assert_called_once()
+                self.assertEqual(metrics['original_control_evidence'],'SKIPPED_BY_DISPLAYED_BODY_POLICY')
+                value=proof[hashlib.sha256(b'displayed').hexdigest()]
+                self.assertEqual(value['body_policy'],'displayed')
+                self.assertIsNone(value['original_remaining'])
+                self.assertIsNone(value['original_verified'])
+                self.assertIsNone(pilot.acceptance_rejection(raw,value))
+                self.assertEqual(len(self.planning_writer().plan([raw],proof)),1)
+                self.assertEqual(pilot.acceptance_rejection(raw,dict(value,more_remaining=1)),'more_control_unresolved')
+                self.assertEqual(pilot.acceptance_rejection(raw,dict(value,fingerprint=b'changed')),'body_changed_after_audit')
+                self.assertEqual(pilot.acceptance_rejection(dict(raw,body=''),value),'rating_only_unverified')
+
     def test_rating_only_more_requires_resolved_details_and_structural_evidence(self):
         for details_after in (0,3):
             with self.subTest(details_after=details_after):

@@ -42,11 +42,12 @@ def acceptance_rejection(raw, evidence):
         return 'body_control_click_failed'
     if evidence.get('more_remaining') != 0:
         return 'more_control_unresolved'
-    if evidence.get('original_remaining') != 0:
+    displayed_body = evidence.get('body_policy') == 'displayed'
+    if not displayed_body and evidence.get('original_remaining') != 0:
         return 'original_control_unresolved'
     if evidence.get('more_verified') is not True:
         return 'more_resolution_unverified'
-    if evidence.get('original_verified') is not True:
+    if not displayed_body and evidence.get('original_verified') is not True:
         return 'original_resolution_unverified'
     body = raw.get('body')
     if not isinstance(body,str):
@@ -226,7 +227,8 @@ class SourceWriter:
             if self.deadline is not None:
                 audit_deadline = min(audit_deadline, self.deadline - (PARTIAL_WRITE_RESERVE if partial else 0))
             audit = probe.audit_body_sample(page,store_key,reviews,limit=len(chosen),
-                deadline=audit_deadline,evidence_sink=evidence,selected_ids=chosen)
+                deadline=audit_deadline,evidence_sink=evidence,selected_ids=chosen,
+                preserve_displayed=True)
             if audit['context_lost'] or audit['identity_mismatch']:
                 if partial and probe.blocked(page):
                     raise ValueError('ACCESS_RESTRICTED_STOPPED')
