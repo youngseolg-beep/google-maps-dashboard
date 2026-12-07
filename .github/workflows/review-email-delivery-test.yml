@@ -1,0 +1,46 @@
+name: review-email-delivery-test
+on:
+  push:
+    branches: [test/review-email-report]
+    paths:
+      - '.github/workflows/review-email-delivery-test.yml'
+permissions:
+  contents: read
+concurrency:
+  group: review-email-delivery-test
+  cancel-in-progress: false
+jobs:
+  smtp-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Send one explicit test message
+        env:
+          REPORT_SMTP_HOST: smtp.gmail.com
+          REPORT_SMTP_PORT: '587'
+          REPORT_SMTP_USER: ${{ secrets.REPORT_EMAIL_ADDRESS }}
+          REPORT_SMTP_PASSWORD: ${{ secrets.REPORT_SMTP_PASSWORD }}
+          REPORT_EMAIL_FROM: ${{ secrets.REPORT_EMAIL_ADDRESS }}
+          REPORT_EMAIL_TO: ${{ secrets.REPORT_EMAIL_ADDRESS }}
+        run: |
+          PYTHONPATH=scraper python - <<'PY'
+          from review_daily_email_runtime import send_report
+          try:
+              send_report({
+                  "subject": "[SV REVIEW MASTER] 이메일 발송 테스트",
+                  "body": "자동 크롤링 리포트 발송 연결을 확인하기 위한 테스트 메일입니다.\n\n실제 크롤링 결과가 아니며, 운영 DB와 크롤러는 변경하지 않았습니다."
+              })
+          except Exception as exc:
+              print("REPORT_DELIVERY_FAILED: " + type(exc).__name__)
+              code = getattr(exc, "smtp_code", None)
+              if isinstance(code, int):
+                  print("SMTP_STATUS_CODE: " + str(code))
+              raise SystemExit(2)
+          print("REPORT_SMTP_ACCEPTED")
+          PY
