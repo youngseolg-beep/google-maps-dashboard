@@ -24,7 +24,9 @@ def daily_report(*, date_kst, active_ids, runs, new_count, low_count, deadline_r
     latest = {}
     uncertain = set()
     last_finished = None
+    last_unfinished = False
     for run in runs:
+        last_unfinished = not bool(run.get("finished_kst"))
         if run.get("finished_kst"):
             last_finished = run["finished_kst"]
         for item in run.get("stores", []):
@@ -51,6 +53,9 @@ def daily_report(*, date_kst, active_ids, runs, new_count, low_count, deadline_r
     if not runs:
         status = "실패" if deadline_reached else "진행 확인 필요"
         detail = ["당일 실행 기록 없음. PC 전원·로그인·네트워크 또는 예약 작업 확인 필요. 정확한 원인은 미확인."]
+    elif last_unfinished:
+        status = "실패" if deadline_reached else "진행 확인 필요"
+        detail = ["최근 실행의 종료 기록 미확인. 실행 중 또는 중단 가능성; 상세 원인 미확인."]
     elif partial or missing:
         status = "부분 완료" if complete or new_count else ("실패" if deadline_reached else "진행 확인 필요")
         detail = [f"- {reason}: {count}개 매장" for reason, count in reasons.items()]
