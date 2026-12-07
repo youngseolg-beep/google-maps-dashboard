@@ -39,6 +39,10 @@ def main():
                             "newest_sort_status":result.get("newest_sort_status"),
                             "observed_unique":result.get("observed_unique",0),
                             "head_verified":result.get("newest_head_sample_verified",False),
+                            "phase":result.get("phase"),
+                            "error_type":result.get("error_type"),
+                            "error_details":result.get("error_details"),
+                            "ui_summary":result.get("ui_summary"),
                             "database_writes":False}
                         row["pass"] = bool(row["head_verified"] and row["observed_unique"]>=30
                             and probe.newest_sort_verified(row["newest_sort_status"])
