@@ -140,6 +140,7 @@ class SourceWriter:
         self.daily_holds = set(daily_pending) - self.known - self.historical_ids
         self.unanchored_daily_ids = {h for h in self.daily_holds if daily_pending[h] == 'publication_baseline_unavailable'}
         self.publication_cutoff = self.journal.publication_cutoff(self.store['id'])
+        self.candidate_observation_starts = self.journal.daily_candidate_observation_starts(self.store['id'])
         self.publication_observed_at = None
         self.publication_display_since = publication_time()
         self.excluded_historical = set()
@@ -269,7 +270,8 @@ class SourceWriter:
             self.unanchored_daily_ids.update(self.daily_holds)
             self.held.update((h,'publication_baseline_unavailable') for h in self.daily_holds)
         if self.commit:
-            self.journal.record_daily_candidates(self.store['id'], candidates, resolved, self.held)
+            self.journal.record_daily_candidates(self.store['id'], candidates, resolved, self.held,
+                                                 observation_started_at=self.publication_display_since)
 
     def verified_visible_order(self, page, reviews, store_key, depth, *, require_date_contrast=True):
         if probe.blocked(page):
@@ -518,15 +520,23 @@ class SourceWriter:
                 accepted.append(item)
         return accepted
 
+    def candidate_publication_cutoff(self, source):
+        cutoff = self.publication_cutoff
+        started = self.candidate_observation_starts.get(source)
+        if started is None:
+            if source in self.unanchored_daily_ids:
+                return None
+            started = self.publication_display_since
+        return cutoff if cutoff is not None and cutoff < started else None
+
     def daily_new_records(self, records, observed_at):
         verified = []
         for raw in records:
             source = production.hash_google_source_review_id(self.store['id'],raw.get('source_id'))
             if source in self.known or source in self.historical_ids:
                 continue
-            reason = ('publication_baseline_unavailable' if source in self.unanchored_daily_ids
-                      else publication_age_result(raw, self.publication_cutoff, observed_at,
-                                                  display_since=self.publication_display_since))
+            reason = publication_age_result(raw, self.candidate_publication_cutoff(source), observed_at,
+                                            display_since=self.publication_display_since)
             if reason == 'publication_predates_daily_window':
                 if self.commit:
                     self.journal.record_historical_candidate(self.store['id'],source)

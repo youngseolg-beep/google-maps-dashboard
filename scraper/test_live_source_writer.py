@@ -85,16 +85,19 @@ function node(innerText,title=''){
     return {innerText,children:[],getClientRects:()=>[1],closest:()=>null,
             getAttribute:attr=>attr==='title'?title:''};
 }
-for(const mode of ['published','edited','hidden-marker','separate-marker','fallback']){
-    const date=node(mode==='edited'?'Edited 2 hours ago':'2 hours ago',mode==='hidden-marker'?'Edited':'');
-    const nodes=mode==='separate-marker'?[date,node('Edited')]:[date];
-    const card={querySelectorAll:sel=>sel==='.rsqaof,.xRkPPb'?(mode==='fallback'?[]:[date]):nodes};
+for(const mode of ['published','rsqaWe','rsqaWe-edited','rsqaWe-hidden','rsqaWe-ambiguous','edited','hidden-marker','separate-marker','fallback']){
+    const date=node(mode==='edited'?'Edited 2 hours ago':'2 hours ago',['hidden-marker','rsqaWe-edited'].includes(mode)?'Edited':'');
+    if(mode==='rsqaWe-hidden')date.getClientRects=()=>[];
+    const nodes=mode==='separate-marker'?[date,node('Edited')]:mode==='rsqaWe-ambiguous'?[date,node('3 hours ago')]:[date];
+    const card={querySelectorAll:sel=>sel==='span,time'?nodes:
+        mode.startsWith('rsqaWe')?(sel.includes('.DU9Pgb > span.rsqaWe')?[date]:[]):mode==='fallback'?[]:[date]};
     console.log(JSON.stringify([mode,readDates(card).publicationLabelVerified]));
 }
 """
         result=subprocess.run(['node','-e',js],input=json.dumps(source),text=True,capture_output=True,check=True)
         self.assertEqual(dict(json.loads(line) for line in result.stdout.splitlines()),
-                         {'published':True,'edited':False,'hidden-marker':False,'separate-marker':False,'fallback':False})
+                         {'published':True,'rsqaWe':True,'rsqaWe-edited':False,'rsqaWe-hidden':False,
+                          'rsqaWe-ambiguous':False,'edited':False,'hidden-marker':False,'separate-marker':False,'fallback':False})
 
     def test_daily_overlap_quorum_requires_current_linked_tail_and_stable_ids(self):
         from review_incremental_boundary import daily_overlap
@@ -1701,6 +1704,47 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(audited,[])
         self.assertEqual(len(self.saved()),32)
         self.assertTrue(all(row in self.saved() for row in before))
+
+    def test_unanchored_retry_requires_verified_cutoff_before_durable_first_observation(self):
+        now=1_800_000_000
+        prior=[card(f'retry-prior-{i}',author=f'Prior {i}') for i in range(30)]
+        self.run_frontier_capture(prior,evidence(prior),published_at=now-7200)
+        anchored=card('unanchored-known-first',author='Retry with evidence',date='5 minutes ago')
+        legacy=card('unanchored-unknown-first',author='Legacy pending review',date='5 minutes ago')
+        verified=card('independent-new',author='Independently new',date='5 minutes ago')
+        hashes=[production.hash_google_source_review_id(self.store['id'],row['source_id']) for row in (anchored,legacy)]
+        journal=self.frontier_journal()
+        journal.record_daily_candidates(self.store['id'],hashes[:1],set(),
+            {hashes[0]:'publication_baseline_unavailable'},observation_started_at=now-3600)
+        journal.record_daily_candidates(self.store['id'],hashes[1:],set(),
+            {hashes[1]:'publication_baseline_unavailable'})
+        # A retry cannot replace a stored first observation or date a legacy hold.
+        journal.record_daily_candidates(self.store['id'],hashes,set(),{},observation_started_at=now)
+        self.assertEqual(journal.daily_candidate_observation_starts(self.store['id']),{hashes[0]:now-3600})
+        journal.close()
+        visible=[anchored,legacy,verified]+prior
+        result,audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now)
+        self.assertEqual(result['status'],'PARTIAL_APPEND_CONFIRMED')
+        self.assertEqual(result['confirmed_new'],2)
+        self.assertEqual(set(audited),{anchored['source_id'],verified['source_id']})
+        journal=self.frontier_journal()
+        self.assertEqual(journal.daily_candidates(self.store['id']),{hashes[1]:'publication_baseline_unavailable'})
+        self.assertEqual(journal.daily_candidate_observation_starts(self.store['id']),{})
+        journal.close()
+        result,_,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now+60)
+        self.assertEqual(result['confirmed_new'],0)
+
+    def test_unanchored_retry_rejects_cutoff_equal_to_or_after_first_observation(self):
+        writer=pilot.SourceWriter.__new__(pilot.SourceWriter)
+        writer.candidate_observation_starts={'recorded':100}
+        writer.unanchored_daily_ids={'recorded','legacy'}
+        writer.publication_display_since=400
+        for cutoff in (None,100,101):
+            writer.publication_cutoff=cutoff
+            self.assertIsNone(writer.candidate_publication_cutoff('recorded'))
+            self.assertIsNone(writer.candidate_publication_cutoff('legacy'))
+        writer.publication_cutoff=99
+        self.assertEqual(writer.candidate_publication_cutoff('recorded'),99)
 
     def test_legacy_frontier_without_date_reference_starts_safe_and_retains_individual_hold(self):
         now = 1_800_000_000

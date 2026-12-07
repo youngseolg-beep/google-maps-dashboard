@@ -77,6 +77,10 @@ class AttemptJournal:
             self.db.execute('CREATE TABLE IF NOT EXISTS initial_review_collection (store_id TEXT PRIMARY KEY,completed INTEGER NOT NULL CHECK(completed IN (0,1)))')
             self.db.execute('CREATE TABLE IF NOT EXISTS daily_publication_cutoffs (store_id TEXT PRIMARY KEY,observed_at REAL NOT NULL)')
 
+            self.db.execute('CREATE TABLE IF NOT EXISTS daily_candidate_observation_starts ('
+                            'store_id TEXT NOT NULL,source_hash TEXT NOT NULL,started_at REAL NOT NULL,'
+                            'PRIMARY KEY(store_id,source_hash))')
+
     def close(self):
         self.db.close()
 
@@ -112,12 +116,23 @@ class AttemptJournal:
         return dict(self.db.execute('SELECT source_hash,reason FROM daily_review_candidates WHERE store_id=?',
                                     (store_id,)))
 
-    def record_daily_candidates(self, store_id, candidates, known, held):
+    def daily_candidate_observation_starts(self, store_id):
+        return dict(self.db.execute('SELECT source_hash,started_at FROM daily_candidate_observation_starts '
+                                    'WHERE store_id=?',(store_id,)))
+
+    def record_daily_candidates(self, store_id, candidates, known, held, *, observation_started_at=None):
         with self.db:
-            for source in self.daily_candidates(store_id).keys() & known:
+            previous = self.daily_candidates(store_id)
+            for source in previous.keys() & known:
+                self.db.execute('DELETE FROM daily_candidate_observation_starts WHERE store_id=? AND source_hash=?',
+                                (store_id,source))
                 self.db.execute('DELETE FROM daily_review_candidates WHERE store_id=? AND source_hash=?',
                                 (store_id,source))
             for source in set(candidates)-known:
+                # A revisit cannot timestamp an existing legacy hold.
+                if observation_started_at is not None and source not in previous:
+                    self.db.execute('INSERT INTO daily_candidate_observation_starts VALUES (?,?,?) '
+                                    'ON CONFLICT DO NOTHING',(store_id,source,observation_started_at))
                 self.db.execute('INSERT INTO daily_review_candidates VALUES (?,?,?) '
                                 'ON CONFLICT(store_id,source_hash) DO UPDATE SET reason=excluded.reason WHERE ? IS NOT NULL',
                                 (store_id,source,held.get(source,'capture_unresolved'),held.get(source)))

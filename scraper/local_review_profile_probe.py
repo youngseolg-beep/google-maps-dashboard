@@ -522,7 +522,7 @@ const cleanDate = value => value.replace(/\s+/g, ' ').trim()
 const relative = /^(?:(?:\d+|한)\s*(?:초|분|시간|일|주|개월|달|년)\s*전|일주일\s*전|하루\s*전|어제|방금|(?:\d+|a|an|one)\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago)$/i;
 const absolute = /^(?:\d{4}[.\-/]\s*\d{1,2}[.\-/]\s*\d{1,2}\.?|\d{4}년\s*\d{1,2}월\s*\d{1,2}일)$/;
 const dates = new Set();
-const dedicated = [...card.querySelectorAll('.rsqaof,.xRkPPb')].filter(isMetadata);
+const dedicated = [...card.querySelectorAll('.rsqaof,.xRkPPb,.DU9Pgb > span.rsqaWe')].filter(isMetadata);
 // A dedicated date element can wrap its visible date in child spans.
 // Other metadata candidates must remain leaf nodes.
 const dateNodes = [...new Set([...dedicated, ...card.querySelectorAll('span,time')])];
