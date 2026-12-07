@@ -40,6 +40,7 @@ def main():
                             "observed_unique":result.get("observed_unique",0),
                             "head_verified":result.get("newest_head_sample_verified",False),
                             "phase":result.get("phase"),
+                            "sort_evidence":result.get("newest_sort_evidence",[]),
                             "error_type":result.get("error_type"),
                             "error_details":result.get("error_details"),
                             "ui_summary":result.get("ui_summary"),
