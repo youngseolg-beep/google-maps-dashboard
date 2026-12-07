@@ -29,13 +29,13 @@ jobs:
       - name: Install test dependencies
         run: |
           pip install -r scraper/requirements.txt
-          python -m py_compile scraper/cloud_review_ui_matrix.py scraper/local_review_profile_probe.py
+          python -m py_compile scraper/cloud_review_readonly_smoke.py scraper/local_review_profile_probe.py
       - name: Verify native Chrome availability
         run: google-chrome --version
-      - name: Compare ordinary cloud browser UI
+      - name: Verify newest review depth in standard headed Chrome
         env:
           GOOGLE_MAPS_STORAGE_STATE_B64: ${{ secrets.GOOGLE_MAPS_STORAGE_STATE_B64 }}
           SUPABASE_URL: ""
           SUPABASE_SERVICE_ROLE_KEY: ""
           SUPABASE_SECRET_KEY: ""
-        run: xvfb-run -a python scraper/cloud_review_ui_matrix.py
+        run: xvfb-run -a python scraper/cloud_review_readonly_smoke.py

@@ -22,7 +22,7 @@ def main():
     results = []
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(channel="chrome", headless=True)
+            browser = p.chromium.launch(channel="chrome", headless=False)
             try:
                 for key in ("thailand","taiwan"):
                     ctx = None
