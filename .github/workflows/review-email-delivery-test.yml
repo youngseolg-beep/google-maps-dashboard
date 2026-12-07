@@ -24,16 +24,16 @@ jobs:
         env:
           REPORT_SMTP_HOST: smtp.gmail.com
           REPORT_SMTP_PORT: '587'
-          REPORT_SMTP_USER: ${{ secrets.REPORT_EMAIL_ADDRESS }}
+          REPORT_SMTP_USER: ${{ secrets.REPORT_EMAIL_FROM }}
           REPORT_SMTP_PASSWORD: ${{ secrets.REPORT_SMTP_PASSWORD }}
-          REPORT_EMAIL_FROM: ${{ secrets.REPORT_EMAIL_ADDRESS }}
+          REPORT_EMAIL_FROM: ${{ secrets.REPORT_EMAIL_FROM }}
           REPORT_EMAIL_TO: ${{ secrets.REPORT_EMAIL_ADDRESS }}
         run: |
           PYTHONPATH=scraper python - <<'PY'
           from review_daily_email_runtime import send_report
           try:
               send_report({
-                  "subject": "[SV REVIEW MASTER] 이메일 발송 테스트",
+                  "subject": "[SV REVIEW MASTER] 신규 발신 계정 테스트",
                   "body": "자동 크롤링 리포트 발송 연결을 확인하기 위한 테스트 메일입니다.\n\n실제 크롤링 결과가 아니며, 운영 DB와 크롤러는 변경하지 않았습니다."
               })
           except Exception as exc:
