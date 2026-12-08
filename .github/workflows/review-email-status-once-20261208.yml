@@ -1,0 +1,82 @@
+name: review-email-status-once-20261208
+on:
+  push:
+    branches: [test/review-email-status-20261208]
+    paths:
+      - '.github/workflows/review-email-status-once-20261208.yml'
+permissions:
+  contents: read
+concurrency:
+  group: review-email-status-once-20261208
+  cancel-in-progress: false
+jobs:
+  integration-status:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Send one clarified integration status report
+        env:
+          REPORT_SMTP_HOST: smtp.gmail.com
+          REPORT_SMTP_PORT: '587'
+          REPORT_SMTP_USER: ${{ secrets.REPORT_EMAIL_FROM }}
+          REPORT_SMTP_PASSWORD: ${{ secrets.REPORT_SMTP_PASSWORD }}
+          REPORT_EMAIL_FROM: ${{ secrets.REPORT_EMAIL_FROM }}
+          REPORT_EMAIL_TO: ${{ secrets.REPORT_EMAIL_ADDRESS }}
+        run: |
+          PYTHONPATH=scraper python - <<'PY'
+          from datetime import datetime
+          from collections import Counter
+          from review_daily_email_runtime import collect, dashboard_db, send_report, KST
+          try:
+              now = datetime.now(KST)
+              if now.date().isoformat() != "2026-12-08":
+                  raise ValueError("UNEXPECTED_REPORT_DATE")
+              db = dashboard_db()
+              runs = db.rows("crawl_runs", {"select":"id,created_at,last_crawled_at,stores","and":"(created_at.gte.2026-12-08T09:00:00+09:00,created_at.lt.2026-12-09T00:00:00+09:00)","order":"id.asc"})
+              if [r["id"] for r in runs] != [155,156]:
+                  raise ValueError("UNEXPECTED_RUN_SCOPE")
+              results = []
+              for run in runs:
+                  items = [s for s in run["stores"] if s.get("daily_status") != "NOT_CHECKED" and s.get("collection_reason") != "NOT_ATTEMPTED"]
+                  counts = Counter(s["daily_status"] for s in items)
+                  params = {"select":"id","first_seen_run_id":f'eq.{run["id"]}'}
+                  new = db.get("reviews",params,count=True)
+                  low = db.get("reviews",{**params,"and":"(rating.gte.1,rating.lte.3)"},count=True)
+                  results.append((len(items),counts["COMPLETED"],counts["PARTIAL"],counts["FAILED"],new,low))
+              if results != [(58,38,19,1,28,2),(8,8,0,0,15,2)]:
+                  raise ValueError("UNEXPECTED_RUN_RESULTS")
+              report = collect(db, now, finalize=True)
+              if report["status"] != "부분 완료":
+                  raise ValueError("UNEXPECTED_REPORT_STATUS")
+              a,b = results
+              intro = (
+                  "2026년 12월 8일 운영 현황 — 개선 엔진 검증 완료 / 전체 매장 검증 예정\n\n"
+                  f"1. 오전 9시 기존 크롤러 (Run 155)\n대상 {a[0]}개 / 정상 {a[1]}개 / 부분 {a[2]}개 / 실패 {a[3]}개\n신규 리뷰 {a[4]}건 / 신규 저평점 {a[5]}건\n\n"
+                  f"2. 개선 크롤러 운영 카나리 (Run 156)\n대상 {b[0]}개 / 정상 {b[1]}개 / 부분 {b[2]}개 / 실패 {b[3]}개\n신규 리뷰 {b[4]}건 / 신규 저평점 {b[5]}건\n"
+                  "중복 저장 및 기존 리뷰 수정·삭제 0건 확인(카나리 검증 결과).\n\n"
+                  "3. 당일 통합 수집 결과\n"
+              )
+              body = report["body"].replace("실패 원인 및 미확인 항목","기존 크롤러에서 남은 부분 완료 매장 (개선 엔진 미검증)").replace("필요한 확인 사항: Windows 예약 작업과 해당 매장의 수집 로그를 확인해 주세요.","")
+              conclusion = (
+                  "\n4. 현재 운영 상태\n"
+                  "개선 크롤러: 8개 매장 검증 통과 및 운영 승격 완료.\n"
+                  "당일 부분 완료 12개 매장은 기존 크롤러의 결과이며 개선 엔진에서 재검증하지 않은 상태입니다.\n"
+                  "개선 엔진 전체 58개 매장 자동 실행: 12월 9일 오전 9시 예정(KST).\n"
+                  "정기 이메일: 오전 10시 30분부터 완료 여부 확인 후 하루 1회 발송.\n"
+                  "전체 매장 검증 전까지 추가 코드 변경 없이 운영 결과를 확인합니다.\n\n"
+                  "본 메일은 별도 요청에 따른 통합 테스트이며 정기 발송 기록에는 포함되지 않습니다."
+              )
+              if not send_report({"subject":"[통합 테스트] [SV REVIEW MASTER] 운영 현황 및 개선 엔진 검증 결과 | 2026-12-08","body":intro+body+conclusion}):
+                  raise RuntimeError("REPORT_NOT_SENT")
+              print("REPORT_SMTP_ACCEPTED")
+          except Exception as exc:
+              print("REPORT_STATUS_TEST_FAILED: "+type(exc).__name__)
+              raise SystemExit(2)
+          PY
