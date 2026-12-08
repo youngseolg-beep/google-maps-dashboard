@@ -62,20 +62,6 @@ class WriterPlanning(unittest.TestCase):
                 self.assertEqual(err.exception.code,2)
                 auth.assert_not_called()
 
-    def test_daily_publication_requires_clear_date_bounds_and_unedited_metadata(self):
-        now = 1_800_000_000
-        cutoff = now - 6*3600
-        check = pilot.publication_age_result
-        row = card('proof',date='2 hours ago')
-        self.assertIsNone(check(row,cutoff,now))
-        self.assertEqual(check(row,None,now),'publication_baseline_unavailable')
-        self.assertEqual(check(row,cutoff,now,display_since=cutoff+3600),'publication_date_overlaps_daily_window')
-        self.assertEqual(check(dict(row,date_label='8 hours ago'),cutoff,now),'publication_predates_daily_window')
-        self.assertEqual(check(dict(row,date_label='6 hours ago'),cutoff,now),'publication_date_overlaps_daily_window')
-        self.assertEqual(check(dict(row,date_label='Edited 2 hours ago'),cutoff,now),'publication_date_unverified')
-        self.assertEqual(check(dict(row,publication_label_verified=False),cutoff,now),'publication_date_unverified')
-        self.assertEqual(check(dict(row,date_label=None),cutoff,now),'publication_date_unverified')
-
     @unittest.skipUnless(shutil.which('node'),'Node required for publication metadata fixture')
     def test_daily_publication_dom_rejects_edited_and_fallback_labels(self):
         source=pilot.probe.REVIEW_DATE_METADATA_JS
@@ -99,19 +85,18 @@ for(const mode of ['published','rsqaWe','rsqaWe-edited','rsqaWe-hidden','rsqaWe-
                          {'published':True,'rsqaWe':True,'rsqaWe-edited':False,'rsqaWe-hidden':False,
                           'rsqaWe-ambiguous':False,'edited':False,'hidden-marker':False,'separate-marker':False,'fallback':False})
 
-    def test_daily_overlap_quorum_requires_current_linked_tail_and_stable_ids(self):
-        from review_incremental_boundary import daily_overlap
-        head=[f'{i:064x}' for i in range(30)]
-        new=f'{99:064x}'
-        visible=[new]+head[:7]+head[8:]
-        self.assertEqual(daily_overlap(head,visible,set(head)),
-                         dict(end=30,matched=29,linked_tail=10,candidates=[new]))
-        self.assertIsNone(daily_overlap(head,visible,set(head[:24])))
-        self.assertIsNone(daily_overlap(head,head[:18]+[new]*12,set(head)))
-        unrelated=[f'{i:064x}' for i in range(40,60)]
-        self.assertIsNone(daily_overlap(head,head[:10]+unrelated,set(head+unrelated)))
+    def test_incremental_overlap_tolerates_sparse_legacy_gaps_and_requires_known_tail(self):
+        from review_incremental_boundary import incremental_overlap
+        known=[f'{i:064x}' for i in range(80)]
+        unseen=f'{99:064x}'
+        self.assertEqual(incremental_overlap(known[:20]+[unseen]+known[20:24],set(known)),0)
+        self.assertEqual(incremental_overlap([unseen]+list(reversed(known[:20])),set(known)),20)
+        self.assertEqual(incremental_overlap(known[:17]+[unseen]+known[17:22],set(known)),22)
+        old_gaps=[f'{i:064x}' for i in range(100,111)]
+        self.assertEqual(incremental_overlap(known[:40]+old_gaps+known[40:45],set(known)),19)
+        self.assertEqual(incremental_overlap(known[:20]+known[:1],set(known)),0)
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows DPAPI required')
+    @unittest.skipUnless(os.name=='nt','DPAPI is Windows only')
     def test_frontier_diagnostic_checkpoint_is_dpapi_protected(self):
         from review_source_attempt_journal import frontier_checkpoint_blob
         payload = b'{"ordered_observed_hashes":["synthetic-window"]}'
@@ -120,13 +105,12 @@ for(const mode of ['published','rsqaWe','rsqaWe-edited','rsqaWe-hidden','rsqaWe-
         self.assertEqual(frontier_checkpoint_blob(protected, decrypt=True), payload)
 
     def test_local_frontier_requires_all_30_ids_and_accounts_for_interleaved_new_ids(self):
-        from review_incremental_boundary import observed_frontier_prefix, observed_frontier_reached, observed_frontier_summary
+        from review_incremental_boundary import observed_frontier_prefix, observed_frontier_reached
         head=[f'{i:064x}' for i in range(30)]
         # Actual Wolter shape: prior index 7 moves to the front; all 30 survive.
         moved=[head[7]]+head[:7]+head[8:]
         self.assertTrue(observed_frontier_reached(head,moved))
         self.assertEqual(observed_frontier_prefix(head,moved),[])
-        self.assertEqual(observed_frontier_summary(head,moved)['status'],'COMPLETE_REORDERED_OVERLAP')
         fresh=[f'{i:064x}' for i in range(100,251)]
         observed=fresh[:100]+moved[:10]+fresh[100:]+moved[10:]
         self.assertEqual(observed_frontier_prefix(head,observed),fresh)
@@ -160,6 +144,16 @@ for(const mode of ['published','rsqaWe','rsqaWe-edited','rsqaWe-hidden','rsqaWe-
         self.assertEqual(batch.select_resume_tasks(tasks,report,'recent','fixture')[0],[])
         report['capture_mode']='recent';rows[-1]['stop_reason']='NO_FURTHER_SCROLL_OR_NEW_IDS'
         self.assertEqual(batch.select_resume_tasks(tasks,report,'recent','fixture')[0],[])
+
+    def test_incremental_resume_reconciles_uncertain_write_and_skips_onboarding(self):
+        tasks, report = self.resume_fixture()
+        report['capture_mode'] = 'recent'
+        report['stores'][0].update(status='WRITE_OUTCOME_UNCERTAIN', database_writes='UNKNOWN')
+        report['stores'][1].update(status='INITIAL_HISTORY_REQUIRED', database_writes=False)
+        selected, reconcile = batch.select_resume_tasks(tasks, report, 'recent', 'fixture')
+        self.assertIn(tasks[0], selected)
+        self.assertIn(tasks[0]['store_id'], reconcile)
+        self.assertNotIn(tasks[1], selected)
 
     def planning_writer(self):
         writer=pilot.SourceWriter.__new__(pilot.SourceWriter)
@@ -1280,12 +1274,12 @@ with patch.object(tests.production,'supabase_request',side_effect=case.api), pat
              patch.object(pilot.probe,'audit_body_sample',side_effect=audit) as audit_mock:
             page.locator.return_value.evaluate_all.return_value=[r['source_id'] for r in rows[:20]]
             state=writer.collect_window(page,Mock(),'synthetic',recent=False)
-            self.assertEqual(state['committed'],20)
+            self.assertEqual(state['observed'],20)
             self.assertEqual(len(self.saved()),20)
             restarted=self.writer()
             page.locator.return_value.evaluate_all.return_value=[r['source_id'] for r in rows]
             state=restarted.collect_window(page,Mock(),'synthetic',recent=False)
-            self.assertEqual(state['committed'],40)
+            self.assertEqual(state['observed'],40)
             self.assertEqual(audit_mock.call_count,2)
             self.assertEqual(audit_mock.call_args.kwargs['selected_ids'],set(r['source_id'] for r in rows[20:]))
         self.assertEqual(len(self.saved()),40)
@@ -1516,7 +1510,7 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         with patch.dict(os.environ,LOCALAPPDATA=self.tmp.name),patch.object(pilot.probe,'verified_db_store',return_value=self.store),patch.object(pilot.probe,'run_once',return_value={'status':'BASELINE_REQUIRED'}) as capture:
             result=batch.run_store(Mock(),None,task,True,1,mode='recent')
         capture.assert_not_called()
-        self.assertEqual(result['status'],'BASELINE_REQUIRED')
+        self.assertEqual(result['status'],'INITIAL_HISTORY_REQUIRED')
         self.assertEqual(result['daily_status'],'NOT_CHECKED')
         self.assertEqual(self.saved(),[])
         row=batch.status_for_run(task,result)
@@ -1553,14 +1547,12 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
             self.assertEqual(kwargs['stream_recent'], mode!='initial-history')
             if mode!='initial-history':
                 self.assertFalse(kwargs['allow_stream_fallback'])
-            if mode=='recent' and not small:
-                self.assertFalse(kwargs['allow_bounded_full_feed'])
             if not verified:
                 return dict(status='NEWEST_SORT_ACTION_OBSERVED_ONLY',expected_total_user_observed=1000)
             if small:
-                stream(page,Mock(),recent_verified=False,full_feed_verified=True)
+                state=stream(page,Mock(),recent_verified=False,full_feed_verified=True)
                 return dict(status='STREAM_CAPTURE_FINISHED',stop_reason='SMALL_FULL_FEED_VERIFIED',
-                            full_feed_daily_verified=True,newest_sort_status='NEWEST_SORT_UI_VERIFIED' if small_ui else 'NEWEST_SORT_ACTION_OBSERVED_ONLY',
+                            full_feed_daily_verified=True,stream=state,newest_sort_status='NEWEST_SORT_UI_VERIFIED' if small_ui else 'NEWEST_SORT_ACTION_OBSERVED_ONLY',
                             expected_total_user_observed=len(records))
             for snapshot in discovery or []:
                 page.locator.return_value.evaluate_all.return_value = snapshot
@@ -1575,23 +1567,20 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
                 flushed=stream(page,Mock(),recent_verified=True,partial_append=True)
                 self.assertFalse(flushed['boundary_reached'])
                 return dict(status='STREAM_CAPTURE_FINISHED',stop_reason='DAILY_DISCOVERY_BUDGET',
-                            newest_sort_status='NEWEST_SORT_BEHAVIOR_VERIFIED',expected_total_user_observed=2557)
+                            newest_sort_status='NEWEST_SORT_BEHAVIOR_VERIFIED',expected_total_user_observed=2557,stream=flushed)
             if mode=='bootstrap' and len(records)>=30:
                 self.assertEqual(state['observed'],30)
                 self.assertTrue(state['boundary_reached'])
                 self.assertEqual(state['boundary_kind'],'bootstrap')
-            elif mode=='recent' and stop!='COLLECTION_TIME_BUDGET':
-                self.assertTrue(state['boundary_reached'])
-            # Real probe flushes the same stable prefix again before returning.
-            stream(page,Mock(),recent_verified=mode!='initial-history')
+            # Final flush can process verified identities without claiming overlap.
+            state=stream(page,Mock(),recent_verified=mode!='initial-history',
+                         partial_append=mode=='recent',full_feed_verified=mode=='initial-history' and not stop)
             return dict(status='COLLECTION_TIME_BUDGET' if stop=='COLLECTION_TIME_BUDGET' else 'STREAM_CAPTURE_FINISHED',
                         stop_reason=stop or ('FRONTIER_BOOTSTRAP_HEAD_REACHED' if len(records)>=30 and mode=='bootstrap'
                                              else 'OBSERVED_FRONTIER_REACHED' if mode=='recent' else 'EXPECTED_TOTAL_REACHED'),
+                        stream=state,full_feed_daily_verified=mode=='initial-history' and not stop,
                         newest_sort_status='NEWEST_SORT_BEHAVIOR_VERIFIED',expected_total_user_observed=len(records))
-        if published_at is None:
-            published_at = 1_800_000_000 - (10*86400 if mode=='bootstrap' else 0)
         with patch.dict(os.environ,LOCALAPPDATA=self.tmp.name), \
-             patch.object(pilot,'publication_time',return_value=published_at), \
              patch.object(pilot.probe,'verified_db_store',return_value=self.store), \
              patch.object(pilot.probe,'run_once',side_effect=capture) as browser, \
              patch.object(pilot.probe,'blocked',return_value=False), \
@@ -1611,6 +1600,75 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         from review_source_attempt_journal import AttemptJournal
         return AttemptJournal(Path(self.tmp.name)/'SVReviewMaster/review-source-requests.sqlite3')
 
+    def test_incremental_uses_supabase_for_80_reviews_and_retired_date_holds(self):
+        stored=[card(f'stored-80-{i}',author=f'Existing {i}') for i in range(80)]
+        writer=self.writer()
+        writer.append(stored,evidence(stored))
+        before=self.saved()
+        (Path(self.tmp.name)/'SVReviewMaster').mkdir(exist_ok=True)
+        journal=self.frontier_journal()
+        old=card('old-date-new-source',author='Same reviewer',date='a month ago')
+        unknown=card('unknown-date-new-source',author='Same reviewer',date=None)
+        hashes=[production.hash_google_source_review_id(self.store['id'],row['source_id']) for row in (old,unknown)]
+        journal.record_daily_candidates(self.store['id'],hashes,set(),
+            {hashes[0]:'publication_baseline_unavailable',hashes[1]:'publication_date_unverified'})
+        journal.record_historical_candidate(self.store['id'],hashes[0])
+        outside='f'*64
+        journal.record_historical_candidate(self.store['id'],outside)
+        journal.close()
+        zero,_,_=self.run_frontier_capture(stored[:30],evidence(stored[:30]),mode='recent')
+        self.assertEqual((zero['status'],zero['confirmed_new']),('DAILY_COMPLETE',0))
+        edited=dict(stored[0],body='Edited in Maps')
+        visible=[old,edited]+stored[1:30]
+        once,audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent')
+        self.assertEqual((once['status'],once['confirmed_new']),('DAILY_COMPLETE',1))
+        self.assertEqual(audited,[old['source_id']])
+        visible=[unknown,old]+stored[1:30]  # a removed linked ID cannot block a newly seen one
+        again,_,_=self.run_frontier_capture(visible,evidence(visible),mode='recent')
+        self.assertEqual((again['status'],again['confirmed_new']),('DAILY_COMPLETE',1))
+        rows=self.saved()
+        self.assertTrue(all(row in rows for row in before))
+        self.assertEqual(len(rows),82)
+        self.assertTrue(all(row['review_date'] is None for row in rows if row['author']=='Same reviewer'))
+        self.assertEqual({row['date'] for row in rows if row['author']=='Same reviewer'},{'a month ago','Unknown'})
+        delta,_,_=self.run_frontier_capture(visible,evidence(visible),mode='recent')
+        self.assertEqual((delta['status'],delta['confirmed_new']),('DAILY_COMPLETE',0))
+        journal=self.frontier_journal()
+        self.assertEqual(journal.daily_candidates(self.store['id']),{})
+        self.assertEqual(journal.backlog(self.store['id']),{outside:'publication_predates_daily_window'})
+        journal.close()
+
+    def test_incremental_isolates_ambiguous_legacy_and_keeps_valid_insert(self):
+        stored=[card(f'legacy-overlap-{i}',author=f'Existing {i}') for i in range(25)]
+        legacy=card('legacy-before-link',author='Ambiguous legacy',body='Legacy body')
+        writer=self.writer()
+        writer.append(stored,evidence(stored))
+        self.api('POST','reviews',body=writer.plan([legacy],evidence([legacy]))[0]['row'])
+        uncertain=card('legacy-new-id',author='Ambiguous legacy',body='Different body')
+        good=card('independent-id',author='Independent new')
+        visible=[uncertain,good]+stored
+        result,_,_=self.run_frontier_capture(visible,evidence(visible),mode='recent')
+        self.assertEqual(result['status'],'PARTIAL_APPEND_CONFIRMED')
+        self.assertEqual(result['confirmed_new'],1)
+        self.assertEqual(result['held_reasons'],{'legacy_identity_ambiguous':1})
+
+    def test_incremental_ignores_invalid_card_and_holds_duplicate_source(self):
+        stored=[card(f'known-{i}',author=f'Existing {i}') for i in range(25)]
+        writer=self.writer()
+        writer.append(stored,evidence(stored))
+        valid=card('unique-source',author='Verified author')
+        repeated=card('duplicate-source',author='Duplicated author')
+        alias=card(' duplicate-source ',author='Duplicated author')
+        malformed=card('  ',author='Invalid ID')
+        visible=[valid,repeated,alias,malformed]+stored
+        result,audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',partial=True)
+        self.assertEqual(audited,[valid['source_id']])
+        self.assertEqual(result['confirmed_new'],1)
+        self.assertEqual(result['duplicate_candidates'],1)
+        self.assertEqual(result['invalid_identity_cards'],1)
+        self.assertEqual(result['held_reasons'],{'duplicate_source_conflict':1})
+        self.assertEqual(result['daily_status'],'PARTIAL')
+
     def test_melbourne_missing_eighth_id_same_total_completes_without_secondary(self):
         old=[card(f'melbourne-old-{i}',author=f'Prior reviewer {i}') for i in range(30)]
         self.run_frontier_capture(old,evidence(old))
@@ -1626,16 +1684,15 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(len(live),len(old))
         result,audited,_=self.run_frontier_capture(live,evidence(live),mode='recent')
         self.assertEqual(result['status'],'DAILY_COMPLETE')
-        self.assertEqual(result['daily_frontier_overlap']['matched'],29)
-        self.assertEqual(result['daily_frontier_overlap']['linked_tail'],10)
+        self.assertEqual(result['stored_overlap'],29)
         self.assertEqual(result['confirmed_new'],1)
         self.assertEqual(audited,[fresh['source_id']])
-        self.assertTrue(result['observed_frontier_saved'])
+        self.assertFalse(result['observed_frontier_saved'])
         self.assertFalse(result['boundary_advanced'])
         self.assertEqual(result['historical_backlog'],1)
         self.assertTrue(all(row in self.saved() for row in original_rows))
         journal=self.frontier_journal()
-        self.assertEqual(journal.frontier(self.store['id'])['generation'],before['generation']+1)
+        self.assertEqual(journal.frontier(self.store['id']),before)
         self.assertEqual(journal.backlog(self.store['id']),{older:'legacy_identity_ambiguous'})
         journal.close()
         result,audited,_=self.run_frontier_capture(live,evidence(live),mode='recent')
@@ -1644,153 +1701,7 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(audited,[])
         self.assertFalse(result['database_writes'])
 
-    def test_historical_backlog_card_inside_recent_prefix_is_not_inserted(self):
-        prior=[card(f'historical-guard-{i}',author=f'Prior {i}') for i in range(30)]
-        self.run_frontier_capture(prior,evidence(prior))
-        recent=card('historical-guard-new',author='New reviewer')
-        old=card('historical-guard-uncollected',author='Historical reviewer')
-        old_hash=production.hash_google_source_review_id(self.store['id'],old['source_id'])
-        journal=self.frontier_journal()
-        journal.record_progress(self.store['id'],[old_hash],set(),{old_hash:'capture_unresolved'})
-        journal.close()
-        observed=[recent]+prior[:7]+[old]+prior[8:]
-        result,audited,_=self.run_frontier_capture(observed,evidence(observed),mode='recent')
-        self.assertEqual(result['status'],'DAILY_COMPLETE')
-        self.assertEqual(result['excluded_historical_candidates'],1)
-        self.assertEqual(result['confirmed_new'],1)
-        self.assertEqual(audited,[recent['source_id']])
-        self.assertEqual(len(self.saved()),31)
-        journal=self.frontier_journal()
-        self.assertEqual(journal.backlog(self.store['id']),{old_hash:'capture_unresolved'})
-        self.assertEqual(journal.daily_candidates(self.store['id']),{})
-        journal.close()
-
-    def test_daily_uncollected_older_id_is_excluded_and_ambiguous_id_retries_independently(self):
-        now = 1_800_000_000
-        prior=[card(f'publication-prior-{i}',author=f'Prior {i}') for i in range(30)]
-        self.run_frontier_capture(prior,evidence(prior),published_at=now-6*3600)
-        before=self.saved()
-        older=card('unlisted-old',author='Previously uncollected',date='3 days ago')
-        new=card('publication-new',author='Confirmed recent',date='2 hours ago')
-        unresolved=card('publication-held',author='Unverified date',date='2 hours ago')
-        unresolved['publication_label_verified']=False
-        old_hash=production.hash_google_source_review_id(self.store['id'],older['source_id'])
-        held_hash=production.hash_google_source_review_id(self.store['id'],unresolved['source_id'])
-        journal=self.frontier_journal()
-        self.assertEqual(journal.backlog(self.store['id']),{})
-        frontier=journal.frontier(self.store['id'])
-        journal.close()
-        visible=[new,unresolved]+prior[:7]+[older]+prior[8:]
-        result,audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now)
-        self.assertEqual(result['status'],'PARTIAL_APPEND_CONFIRMED')
-        self.assertEqual(result['confirmed_new'],1)
-        self.assertEqual(result['daily_unresolved'],1)
-        self.assertEqual(result['excluded_historical_candidates'],1)
-        self.assertEqual(audited,[new['source_id']])
-        self.assertTrue(all(row in self.saved() for row in before))
-        journal=self.frontier_journal()
-        self.assertEqual(journal.frontier(self.store['id']),frontier)
-        self.assertEqual(journal.publication_cutoff(self.store['id']),now-6*3600)
-        self.assertEqual(journal.daily_candidates(self.store['id']),{held_hash:'publication_date_unverified'})
-        self.assertEqual(journal.backlog(self.store['id']),{old_hash:'publication_predates_daily_window'})
-        journal.close()
-        unresolved['publication_label_verified']=True
-        result,audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now+60)
-        self.assertEqual(result['status'],'DAILY_COMPLETE')
-        self.assertEqual(result['confirmed_new'],1)
-        self.assertEqual(audited,[unresolved['source_id']])
-        result, audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now+120)
-        self.assertEqual(result['confirmed_new'],0)
-        self.assertEqual(audited,[])
-        self.assertEqual(len(self.saved()),32)
-        self.assertTrue(all(row in self.saved() for row in before))
-
-    def test_unanchored_retry_requires_verified_cutoff_before_durable_first_observation(self):
-        now=1_800_000_000
-        prior=[card(f'retry-prior-{i}',author=f'Prior {i}') for i in range(30)]
-        self.run_frontier_capture(prior,evidence(prior),published_at=now-7200)
-        anchored=card('unanchored-known-first',author='Retry with evidence',date='5 minutes ago')
-        legacy=card('unanchored-unknown-first',author='Legacy pending review',date='5 minutes ago')
-        verified=card('independent-new',author='Independently new',date='5 minutes ago')
-        hashes=[production.hash_google_source_review_id(self.store['id'],row['source_id']) for row in (anchored,legacy)]
-        journal=self.frontier_journal()
-        journal.record_daily_candidates(self.store['id'],hashes[:1],set(),
-            {hashes[0]:'publication_baseline_unavailable'},observation_started_at=now-3600)
-        journal.record_daily_candidates(self.store['id'],hashes[1:],set(),
-            {hashes[1]:'publication_baseline_unavailable'})
-        # A retry cannot replace a stored first observation or date a legacy hold.
-        journal.record_daily_candidates(self.store['id'],hashes,set(),{},observation_started_at=now)
-        self.assertEqual(journal.daily_candidate_observation_starts(self.store['id']),{hashes[0]:now-3600})
-        journal.close()
-        visible=[anchored,legacy,verified]+prior
-        result,audited,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now)
-        self.assertEqual(result['status'],'PARTIAL_APPEND_CONFIRMED')
-        self.assertEqual(result['confirmed_new'],2)
-        self.assertEqual(set(audited),{anchored['source_id'],verified['source_id']})
-        journal=self.frontier_journal()
-        self.assertEqual(journal.daily_candidates(self.store['id']),{hashes[1]:'publication_baseline_unavailable'})
-        self.assertEqual(journal.daily_candidate_observation_starts(self.store['id']),{})
-        journal.close()
-        result,_,_=self.run_frontier_capture(visible,evidence(visible),mode='recent',published_at=now+60)
-        self.assertEqual(result['confirmed_new'],0)
-
-    def test_unanchored_retry_rejects_cutoff_equal_to_or_after_first_observation(self):
-        writer=pilot.SourceWriter.__new__(pilot.SourceWriter)
-        writer.candidate_observation_starts={'recorded':100}
-        writer.unanchored_daily_ids={'recorded','legacy'}
-        writer.publication_display_since=400
-        for cutoff in (None,100,101):
-            writer.publication_cutoff=cutoff
-            self.assertIsNone(writer.candidate_publication_cutoff('recorded'))
-            self.assertIsNone(writer.candidate_publication_cutoff('legacy'))
-        writer.publication_cutoff=99
-        self.assertEqual(writer.candidate_publication_cutoff('recorded'),99)
-
-    def test_legacy_frontier_without_date_reference_starts_safe_and_retains_individual_hold(self):
-        now = 1_800_000_000
-        prior=[card(f'legacy-time-{i}',author=f'Prior {i}') for i in range(30)]
-        self.run_frontier_capture(prior,evidence(prior))
-        journal=self.frontier_journal()
-        with journal.db:
-            journal.db.execute('DELETE FROM daily_publication_cutoffs WHERE store_id=?',(self.store['id'],))
-        old=journal.frontier(self.store['id'])
-        journal.close()
-        unanchored=card('legacy-uncertain',author='Initially unanchored',date='5 minutes ago')
-        first=[unanchored]+prior
-        result,audited,_=self.run_frontier_capture(first,evidence(first),mode='recent',published_at=now)
-        self.assertEqual(result['status'],'PARTIAL_NO_READY_ROWS')
-        self.assertEqual(result['held_reasons'],{'publication_baseline_unavailable':1})
-        self.assertEqual(audited,[])
-        journal=self.frontier_journal()
-        self.assertEqual(journal.frontier(self.store['id']),old)
-        self.assertEqual(journal.publication_cutoff(self.store['id']),now)
-        journal.close()
-        new=card('legacy-next-fresh',author='New after reference',date='5 minutes ago')
-        second=[new,unanchored]+prior
-        result,audited,_=self.run_frontier_capture(second,evidence(second),mode='recent',published_at=now+3600)
-        self.assertEqual(result['status'],'PARTIAL_APPEND_CONFIRMED')
-        self.assertEqual(result['confirmed_new'],1)
-        self.assertEqual(result['daily_unresolved'],1)
-        self.assertEqual(audited,[new['source_id']])
-
-    def test_daily_does_not_record_unaudited_cards_beyond_overlap_as_existing(self):
-        old=[card(f'tail-old-{i}',author=f'Prior {i}') for i in range(30)]
-        self.run_frontier_capture(old,evidence(old))
-        journal=self.frontier_journal(); before=journal.frontier(self.store['id']); journal.close()
-        novel=card('tail-new',author='Recent reviewer')
-        beyond=card('beyond-boundary',author='Outside the recent window')
-        live=[novel]+old[:21]+old[25:]
-        live += [dict(beyond, source_id=f'beyond-boundary-{i}') for i in range(3)]
-        result,audited,_=self.run_frontier_capture(live,evidence(live),mode='recent')
-        self.assertEqual(result['status'],'DAILY_COMPLETE')
-        self.assertEqual(audited,[novel['source_id']])
-        self.assertFalse(result['observed_frontier_saved'])
-        self.assertEqual(result['frontier_hold_reason'],'UNCHECKED_AFTER_BOUNDARY')
-        journal=self.frontier_journal()
-        self.assertEqual(journal.frontier(self.store['id']),before)
-        journal.close()
-
-    def test_unresolved_daily_candidate_cannot_be_forgotten_on_next_run(self):
+    def test_unobserved_hold_stays_in_journal_without_blocking_current_window(self):
         old=[card(f'pending-old-{i}',author=f'Prior {i}') for i in range(30)]
         self.run_frontier_capture(old,evidence(old))
         fresh=card('pending-unresolved',author='Unresolved new reviewer')
@@ -1800,8 +1711,8 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(result['daily_unresolved'],1)
         self.assertEqual(result['historical_backlog'],0)
         result,_,_=self.run_frontier_capture(old,evidence(old),mode='recent')
-        self.assertEqual(result['daily_status'],'PARTIAL')
-        self.assertEqual(result['daily_unresolved'],1)
+        self.assertEqual(result['daily_status'],'COMPLETED')
+        self.assertEqual(result['daily_unresolved'],0)
         self.assertFalse(result['observed_frontier_saved'])
         result,_,_=self.run_frontier_capture(live,evidence(live),mode='recent')
         self.assertEqual(result['status'],'DAILY_COMPLETE')
@@ -1820,7 +1731,7 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertFalse(result['observed_frontier_saved'])
         journal=self.frontier_journal()
         self.assertEqual(journal.frontier(self.store['id']),before)
-        self.assertEqual(journal.db.execute('select count(*) from daily_frontier_checkpoints').fetchone()[0],1)
+        self.assertEqual(journal.db.execute('select count(*) from daily_frontier_checkpoints').fetchone()[0],0)
         journal.close()
 
     def test_melbourne_lost_post_recovery_is_idempotent(self):
@@ -1887,10 +1798,10 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         journal=self.frontier_journal();other=str(uuid4());head=[f'{i:064x}' for i in range(30)]
         journal.record_progress(other,head,set(head),{},frontier_generation=0,unknown_history=True)
         other_before=journal.frontier(other);backlog=journal.backlog(self.store['id']);journal.close()
-        moved=[records[7]]+records[:7]+records[8:]
+        moved=[records[7]]+records[1:7]+records[8:]
         result,_,_=self.run_frontier_capture(moved,proof,mode='recent')
         self.assertEqual(result['status'],'DAILY_COMPLETE')
-        self.assertEqual(result['daily_frontier_overlap']['status'],'VERIFIED_RECENT_OVERLAP')
+        self.assertGreaterEqual(result['stored_overlap'],20)
         self.assertEqual(result['daily_unresolved'],0)
         self.assertFalse(result['database_writes']);self.assertFalse(result['boundary_advanced'])
         self.assertEqual(self.saved(),before)
@@ -1908,14 +1819,14 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         proof=evidence(moved);proof.pop(hashlib.sha256(fresh['source_id'].encode()).hexdigest())
         result,_,_=self.run_frontier_capture(moved,proof,mode='recent')
         self.assertEqual(result['daily_unresolved'],1)
-        self.assertEqual(result['daily_frontier_overlap']['new_prefix'],1)
+        self.assertEqual(result['discovered_observed'],1)
         self.assertEqual(result['status'],'PARTIAL_NO_READY_ROWS')
         self.assertFalse(result['observed_frontier_saved'])
         journal=self.frontier_journal();self.assertEqual(journal.frontier(self.store['id']),frontier);journal.close()
         self.assertEqual(self.saved(),before)
         result,_,_=self.run_frontier_capture(moved,evidence(moved),mode='recent')
         self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],1)
-        self.assertTrue(result['observed_frontier_saved']);self.assertFalse(result['boundary_advanced'])
+        self.assertFalse(result['observed_frontier_saved']);self.assertFalse(result['boundary_advanced'])
         self.assertTrue(all(row in self.saved() for row in before));self.assertEqual(len(self.saved()),31)
         result,_,_=self.run_frontier_capture(moved,evidence(moved),mode='recent')
         self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],0)
@@ -2004,7 +1915,7 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],0)
         self.assertFalse(result['database_writes']);self.assertEqual(self.saved(),after)
 
-    def test_verified_small_bootstrap_keeps_legacy_ambiguity_but_unblocks_daily_new_ids(self):
+    def test_verified_small_feed_inserts_independent_new_ids_despite_legacy_ambiguity(self):
         legacy=[card('legacy-text',author='Historical A',body='Stored translated text'),
                 card('legacy-empty',author='Historical B',body='',date='11 months ago')]
         legacy[1]['body_absence_evidence']='NO_KNOWN_TEXT_NODES'
@@ -2021,19 +1932,19 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(self.saved(),before)
         journal=self.frontier_journal();saved=journal.small_feed(self.store['id']);self.assertEqual(len(saved['ids']),2);journal.close()
         result,_,_=self.run_frontier_capture(live,evidence(live),mode='recent',small=True)
-        self.assertEqual(result['status'],'DAILY_COMPLETE')
-        self.assertEqual(result['daily_unresolved'],0)
+        self.assertEqual(result['status'],'PARTIAL_NO_READY_ROWS')
+        self.assertEqual(result['daily_unresolved'],2)
         self.assertEqual(result['historical_backlog'],2)
         self.assertFalse(result['database_writes'])
         live.append(card('genuine-new',author='New distinct reviewer',date='5 minutes ago'))
         result,_,_=self.run_frontier_capture(live,evidence(live),mode='recent',small=True,published_at=1_800_003_600)
-        self.assertEqual(result['status'],'DAILY_COMPLETE');self.assertEqual(result['confirmed_new'],1)
+        self.assertEqual(result['status'],'PARTIAL_APPEND_CONFIRMED');self.assertEqual(result['confirmed_new'],1)
         self.assertTrue(all(r in self.saved() for r in before))
         journal=self.frontier_journal();head=journal.small_feed(self.store['id']);journal.close()
         live.append(card('new-unverified',author='New unverified reviewer',date='5 minutes ago'))
         proof=evidence(live);proof.pop(hashlib.sha256(b'new-unverified').hexdigest())
         result,_,_=self.run_frontier_capture(live,proof,mode='recent',small=True,published_at=1_800_007_200)
-        self.assertEqual(result['daily_unresolved'],1);self.assertNotEqual(result['daily_status'],'COMPLETED')
+        self.assertEqual(result['daily_unresolved'],3);self.assertNotEqual(result['daily_status'],'COMPLETED')
         journal=self.frontier_journal();self.assertEqual(journal.small_feed(self.store['id']),head);self.assertIsNone(journal.frontier(self.store['id']));journal.close()
 
     def test_small_feed_lost_post_reconciles_before_advancing_observation(self):
@@ -2091,10 +2002,9 @@ if(r.dailyCompleted!==1||r.historicalBacklog!==36||r.mappingFailed!==1||r.uncert
         self.assertEqual(len(before),29)
         journal=self.frontier_journal();head=journal.frontier(self.store['id'])
         self.assertEqual(len(head['head']),30);self.assertTrue(head['unknown_history']);journal.close()
-        # A separate SourceWriter process/session consumes the saved local head.
+        # A separate run can complete while older held IDs are outside its window.
         new=[card('next'+str(i),author='Next '+str(i)) for i in range(5)]
-        records=new+old[:30];proof=evidence(records)
-        proof.pop(hashlib.sha256(old[0]['source_id'].encode()).hexdigest())
+        records=new+old[1:30];proof=evidence(records)
         result,_,_=self.run_frontier_capture(records,proof,mode='recent')
         self.assertEqual(result['status'],'DAILY_COMPLETE')
         self.assertEqual(result['daily_unresolved'],0)

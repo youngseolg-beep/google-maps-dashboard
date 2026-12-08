@@ -39,44 +39,17 @@ def observed_frontier_reached(head, observed):
     return observed_frontier_prefix(head, observed) is not None
 
 
-def daily_overlap(head, observed, linked):
-    """A stable Newest prefix can bridge absent prior IDs without a second frontier.
-
-    Require broad overlap with the previous observation and current, persisted
-    source links deep in that same window. The full observed prefix through
-    the last match is eligible for candidate auditing, including interleaved IDs.
-    """
-    if not valid_sequence(head) or len(head) < MIN_OVERLAP or not valid_sequence(observed):
-        return None
-    head = head[:MIN_OVERLAP]
-    prior = set(head)
-    positions = [i for i, source in enumerate(observed) if source in prior]
-    linked_tail = len(set(head[-RECOVERY_TAIL:]).intersection(observed, linked))
-    if len(observed) < MIN_OVERLAP or len(positions) < DAILY_MIN_OVERLAP or linked_tail < DAILY_MIN_LINKED_TAIL:
-        return None
-    end = positions[-1] + 1
-    return dict(end=end, matched=len(positions), linked_tail=linked_tail,
-                candidates=[source for source in observed[:end] if source not in prior])
+INCREMENTAL_OVERLAP = 20
+INCREMENTAL_WINDOW = 30
+INCREMENTAL_STORED_TAIL = 5
 
 
-def observed_frontier_summary(head, observed, *, daily_boundary=None):
-    """Aggregate overlap diagnostics only; no source IDs or review content."""
-    if not valid_sequence(head) or len(head)!=MIN_OVERLAP or not valid_sequence(observed):
-        return dict(status='INVALID_OR_MISSING_FRONTIER', matched=0, required=MIN_OVERLAP)
-    positions={h:i for i,h in enumerate(observed)}
-    matched=[h for h in head if h in positions]
-    prefix=observed_frontier_prefix(head,observed)
-    ordered=(prefix is not None and observed[positions[head[0]]:positions[head[0]]+MIN_OVERLAP]==head)
-    if daily_boundary is not None:
-        return dict(status='VERIFIED_RECENT_OVERLAP', matched=daily_boundary['matched'],
-                    required=DAILY_MIN_OVERLAP, linked_tail=daily_boundary['linked_tail'],
-                    required_linked_tail=DAILY_MIN_LINKED_TAIL, observed_through=daily_boundary['end'],
-                    new_prefix=len(daily_boundary['candidates']))
-    return dict(status='COMPLETE_ORDERED_OVERLAP' if ordered else
-                'COMPLETE_REORDERED_OVERLAP' if prefix is not None else 'INCOMPLETE_OVERLAP',
-                matched=len(matched),required=MIN_OVERLAP,
-                observed_through=max((positions[h] for h in matched),default=-1)+1,
-                new_prefix=len(prefix) if prefix is not None else None)
+def incremental_overlap(observed, stored):
+    """Count stored IDs in the recent window after seeing a known trailing run."""
+    if (not valid_sequence(observed) or len(observed)<INCREMENTAL_STORED_TAIL
+            or any(source not in stored for source in observed[-INCREMENTAL_STORED_TAIL:])):
+        return 0
+    return sum(source in stored for source in observed[-INCREMENTAL_WINDOW:])
 
 
 def preview_boundary(store_id, baseline, observed, known, *, newest_verified=False,

@@ -7,44 +7,32 @@ pre-existing production reviews. This fix executes no migration or production
 write. The old single-POST helper remains for existing compatibility
 tests, and is no longer called by either live append entry point.
 
-## Current daily collection policy
+## Incremental policy in this development branch
 
-Use the scheduled 09:00 KST recent mode with a per-store limit of 180 seconds.
-The crawler verifies the Newest action and ordering for ordinary feeds. It starts
-at the newest visible review, includes unseen IDs interleaved with previous
-observations and stops after a stable overlap. At least 20 IDs from the previous
-30 must reappear. At least five of the older ten must match persisted source links
-for this store. The visible order through the boundary is re-read before processing
-candidates. Displayed totals do not determine the ordinary daily stopping point.
-Previously verified small feeds use a stable full ID set after selecting Newest.
-A full set must match the rechecked feed total and only IDs outside the prior set
-are candidates. A tied small feed can prove coverage without proving sort order.
+The scheduler retains 09:00 KST and a 180-second store limit. For each existing
+store, recent mode takes a snapshot of its Supabase source links. It skips known
+IDs even after edits or reordering, and verifies the body and identity of
+previously unseen cards. The English displayed-body policy still resolves More
+controls. Publication dates remain metadata: the raw relative label is kept
+with a null exact date when Maps supplies only a relative value.
 
-Do not advance an observation frontier or mark daily complete when the order or
-overlap is uncertain, a recent candidate remains unresolved, or a write receipt
-is pending. Individually verified candidates can still be appended within a
-verified recent prefix when discovery reaches its reserve. The local journal
-tracks unresolved daily candidates separately from historical backlog. IDs already
-recorded in that backlog stay excluded even when they appear inside the recent
-window. A candidate outside the backlog must also show an unedited publication
-label whose entire conservative time range is after the preceding verified daily
-observation. Candidates whose range is wholly earlier are excluded. Missing,
-edited, or overlapping date evidence remains an individual daily hold. On legacy
-journals without a dated reference, the next verified observation starts the
-clock without guessing an earlier date or releasing unanchored candidates.
-Historical reviews, backlog, and saved secondary evidence remain in place.
-The daily collector neither requires nor seeds a 40-ID secondary frontier.
+A successful run needs verified Newest sorting and a stable, retained window.
+At least 20 of the last 30 observed IDs must be known at the start of the run,
+including the final five consecutively. The writer verifies all unseen IDs in
+the retained window, including those between known IDs. A verified full-feed observation
+also qualifies when a stable set of unique IDs matches the rechecked total.
+An unconfirmed sort on a larger feed can produce a bounded partial observation.
+Zero new reviews is complete when coverage is established. Holds on currently
+observed candidates and uncertain writes remain visible. Old backlog and dates
+have no role in determining daily completion.
 
-Historical collection is a one-time onboarding operation. For one exact newly
-registered store, use the approved collector with
-`--mode initial-history --store-name "<registered name>" --plan-only`
-before changing `--plan-only` to `--commit`. The store must have no prior
-review, source link, or collection state. The same operation may resume after
-interruption until the observed feed is covered and writes are confirmed, then
-further attempts are refused. Use `--mode bootstrap` to establish that store's
-daily observation before routine collection. Daily mode refuses collection
-when there is no existing observation or committed baseline. The earlier
-`--mode backfill` examples below are historical records of prior runs.
+Historical collection is a one-time onboarding operation. Plan an approved
+new store using `--mode initial-history --store-name "<registered name>" --plan-only`.
+The store must have no prior review, source link or collection state.
+After approval, `--commit` streams verified batches. An incomplete onboarding
+run can resume using existing receipts. Daily mode becomes available when the
+full feed is verified and each observation is resolved. Existing stores can
+use their Supabase history without a local bootstrap.
 
 ## Database approval
 
@@ -81,32 +69,12 @@ Verified batches are persisted immediately. Restarting still opens the listing
 at the top. Stored source IDs avoid repeating their body audits or insertion.
 This does not provide direct restoration of a Google Maps scroll position.
 
-`--mode recent` requires explicit Newest UI verification and stable ordered IDs.
-It stops on a previously committed 30-ID boundary or a separately tracked local
-observed frontier, not after 100 cards. The latter is explicitly not a committed
-collection baseline or a claim of complete coverage.
-Already inserted prefixes from a partial run are supported. Without a boundary,
-the first recent run must reach the displayed total before bootstrap. Any missing
-link, held review, unverified sort, changed order, incomplete coverage, or version
-conflict preserves the previous boundary. Stores with fewer than 30 reviews scan
-their full bounded feed each time and do not establish a 30-ID boundary.
-Hard scan/time limits still apply and are reported as incomplete/backlog unknown.
-`--recent-limit` and `--max-body-batches` are accepted as deprecated compatibility
-options; they no longer decide when the live streaming writer stops.
-
-The same SQLite journal retains outstanding historical source hashes/reasons
-in `historical_backlog` and a versioned daily observation head in `daily_frontiers`.
-These are local runtime tables; production schema and RPC are unchanged.
-Backlog persistence and observation-head advancement occur atomically. The
-initial observation head requires verified Newest, a stable ordered prefix,
-at least 30 IDs, and a finished bounded scan. Partial initial coverage is marked
-unknown. Subsequent heads require an exact 30-ID overlap or a full scan; a
-timeout before the previous head does not discard that previous head. Unverified
-sorting, failed context checks or pending write receipts cannot advance it.
-Daily runs can therefore append new reviews without re-scanning the entire old
-backlog. They still report PARTIAL, `historical_backlog`, and
-`historical_coverage_unknown`. Separate backfill runs revisit outstanding IDs.
-The database committed baseline remains blocked while local backlog exists.
+Daily mode leaves existing local and database frontier records intact.
+The journal retains historical backlog and holds currently observed candidates
+by source hash. Prior date-based holds are neither evidence of a stored review
+nor a blocker. An actually observed candidate can be re-evaluated, and an
+independently valid candidate can be written even when another remains held.
+The older run procedures below document their original operational policy.
 
 Legacy text rows are linked only after a unique whitespace-normalized full-body/rating match
 with a whitespace/case-normalized author. Relative date labels may drift.

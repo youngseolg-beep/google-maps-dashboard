@@ -696,7 +696,7 @@ def small_feed_verified(first, second, expected, total_recheck):
             and all(isinstance(h,str) and re.fullmatch(r'[0-9a-f]{64}',h) for h in first))
 
 
-def verify_newest_sort(page, store_key, reviews, evidence=None, *, allow_full_feed=False):
+def verify_newest_sort(page, store_key, reviews, evidence=None, *, allow_full_feed=False, allow_contrast=True):
     """Require explicit state or a discriminating, stable UI/date/ID transition."""
     def context_ok():
         return not blocked(page) and same_place(page.url, store_key) and selected(reviews)
@@ -720,7 +720,7 @@ def verify_newest_sort(page, store_key, reviews, evidence=None, *, allow_full_fe
     record("before_selection")
     before_unmarked = all_sort_options_unmarked(sort_menu_evidence(page))
     contrast_observed=False
-    if before_unmarked and not displayed_age_evidence(before_labels)["clear_inversions"]:
+    if allow_contrast and before_unmarked and not displayed_age_evidence(before_labels)["clear_inversions"]:
         # A monotonic/small relevance head cannot distinguish a Newest action.
         # Use one ordinary visible alternative, then restore Newest below.
         # This is a bounded contrast experiment, never a selected-state claim.
@@ -2049,7 +2049,7 @@ def maps_language_url(url, language):
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(query), p.fragment))
 
 
-def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False, allow_bounded_full_feed=True, stream_discovery_deadline=None, prefer_full_feed=False):
+def run_once(context, expected_total=None, store_key="thailand", auto_total=False, scroll_mode="baseline", audit_fields=False, field_sample=False, body_sample=False, adapter_sample=False, db_sample=False, count_round_limit=240, count_second_limit=600, count_db_audit=False, count_body_audit=False, maps_language="profile", scale_count_budget=False, newest_heads=None, newest_db_audit=False, capture_sink=None, capture_select=None, window_sink=None, recent_limit=None, window_select=None, max_body_batches=4, stream=None, stream_recent=False, deadline=None, allow_stream_fallback=True, daily_without_frontier=False, allow_bounded_full_feed=True, stream_discovery_deadline=None, prefer_full_feed=False, identity_stream=False):
     report = {"status": "NOT_STARTED", "phase": "select_startup_tab",
               "overview_selected": False,
               "reviews_selected": False, "initial_unique": 0,
@@ -2261,8 +2261,10 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                         break
                 total_source = "reviews_rating_summary_rechecked"
             if expected_total is None or not 1 <= expected_total <= MAX_EXPECTED_COUNT:
-                report["status"] = "DISPLAYED_TOTAL_NOT_VERIFIED_OR_OUT_OF_SCOPE"
-                return report
+                if not (identity_stream and stream_recent):
+                    report["status"] = "DISPLAYED_TOTAL_NOT_VERIFIED_OR_OUT_OF_SCOPE"
+                    return report
+                expected_total = None
             if count_body_audit and capture_select is None and window_sink is None and expected_total > MAX_COUNT_BODY_AUDIT:
                 report["status"] = "PILOT_TOTAL_OUT_OF_SCOPE"
                 return report
@@ -2323,9 +2325,21 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
             small_feed=True
         if recent_limit is not None or stream_recent:
             report["newest_sort_evidence"]=[]
-            report["newest_sort_status"] = verify_newest_sort(page, store_key, reviews,report["newest_sort_evidence"],allow_full_feed=full_feed_eligible)
+            sort_options = dict(allow_full_feed=full_feed_eligible)
+            if identity_stream:
+                sort_options["allow_contrast"] = False
+            report["newest_sort_status"] = verify_newest_sort(page, store_key, reviews,report["newest_sort_evidence"],**sort_options)
             if not newest_sort_verified(report["newest_sort_status"]):
-                if (full_feed_eligible and report['newest_sort_status']=='NEWEST_SORT_ACTION_OBSERVED_ONLY'
+                if (identity_stream and stream_recent and not blocked(page)
+                        and same_place(page.url,store_key) and selected(reviews)):
+                    page.keyboard.press("Escape")
+                    if full_feed_eligible:
+                        small_feed=True
+                    else:
+                        report['stream']=stream(page,reviews,recent_verified=False,partial_append=True)
+                        report.update(status='STREAM_CAPTURE_FINISHED',stop_reason=report['newest_sort_status'])
+                        return report
+                elif (full_feed_eligible and report['newest_sort_status']=='NEWEST_SORT_ACTION_OBSERVED_ONLY'
                         and not blocked(page) and same_place(page.url,store_key) and selected(reviews)
                         and newest_menu_item(page) is None):
                     small_feed=True
@@ -2503,7 +2517,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
         scroll_started = time.monotonic()
         check_collection_deadline(deadline)
         report["phase"] = "scroll_review_pane"
-        max_rounds = count_round_limit if expected_total is not None else 8
+        max_rounds = count_round_limit if expected_total is not None or identity_stream else 8
         for i in range(1, max_rounds + 1):
             check_collection_deadline(deadline)
             if blocked(page):
@@ -2513,7 +2527,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 report["status"] = "REVIEW_CONTEXT_LOST"
                 return report
             if stream is not None and not small_feed:
-                if report.get("newest_sort_status")=="NEWEST_SORT_BEHAVIOR_VERIFIED":
+                if not identity_stream and report.get("newest_sort_status")=="NEWEST_SORT_BEHAVIOR_VERIFIED":
                     _,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_MAX_SAMPLE)
                     dates=displayed_age_evidence(labels)
                     if len(labels)<NEWEST_BEHAVIOR_HEAD or not dates["displayed_order_consistent"]:
@@ -2679,6 +2693,25 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 report["initial_unique"], len(seen), blocked(page)
             )
         if stream is not None:
+            if identity_stream and not small_feed and len(seen)==expected_total and report.get("append_only_retained"):
+                # A total is corroboration: require the exact ID set twice, with a
+                # stable total and place context, before claiming entire coverage.
+                ids = lambda: page.locator(".jftiEf").evaluate_all(
+                    "cards=>cards.map(c=>c.getAttribute('data-review-id'))")
+                first=ids()
+                page.wait_for_timeout(1200)
+                second=ids()
+                full=(not blocked(page) and same_place(page.url,store_key) and selected(reviews)
+                      and first==second and len(first)==expected_total
+                      and all(isinstance(i,str) and i for i in first)
+                      and {hashlib.sha256(i.encode()).digest() for i in first}==seen
+                      and (latest_total:=displayed_reviews_total(page))
+                      and stable_overview_total(latest_total,latest_total)==expected_total)
+                if full:
+                    report['stream']=stream(page,reviews,recent_verified=stream_recent,full_feed_verified=True)
+                    if not blocked(page) and same_place(page.url,store_key) and selected(reviews) and ids()==first:
+                        report.update(status='STREAM_CAPTURE_FINISHED',full_feed_daily_verified=True)
+                        return report
             if small_feed:
                 # No persistence callback until the *entire* small visible feed
                 # agrees with the rechecked UI total and a second stable ID read.
@@ -2702,7 +2735,7 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                 report.update(status='STREAM_CAPTURE_FINISHED',stop_reason='SMALL_FULL_FEED_VERIFIED',
                               full_feed_daily_verified=True,incremental_frontier_allowed=False,effective_mode='small_full_feed')
                 return report
-            if report.get("newest_sort_status")=="NEWEST_SORT_BEHAVIOR_VERIFIED":
+            if not identity_stream and report.get("newest_sort_status")=="NEWEST_SORT_BEHAVIOR_VERIFIED":
                 _,labels=ordered_date_sample(page,limit=NEWEST_BEHAVIOR_MAX_SAMPLE)
                 if len(labels)<NEWEST_BEHAVIOR_HEAD or not displayed_age_evidence(labels)["displayed_order_consistent"]:
                     report.update(newest_sort_status="NEWEST_SORT_BEHAVIOR_LOST",effective_mode="bounded_backfill",
@@ -2710,13 +2743,16 @@ def run_once(context, expected_total=None, store_key="thailand", auto_total=Fals
                     if not allow_stream_fallback:
                         report['status']='NEWEST_SORT_BEHAVIOR_LOST'
                         return report
+            if identity_stream and report.get('stream', {}).get('boundary_reached'):
+                report['status'] = 'STREAM_CAPTURE_FINISHED'
+                return report
             # Flush the final visible batch even when the last wheel reaches a cap.
             verified = stream_recent and newest_sort_verified(report.get('newest_sort_status'))
             partial = (verified and stream_discovery_deadline is not None and not fallback_backfill
                        and not report.get('stream', {}).get('boundary_reached')
                        and report['stop_reason'] in {'DAILY_DISCOVERY_BUDGET', 'TIME_BUDGET_REACHED',
                                                     'ROUND_LIMIT', 'NO_FURTHER_SCROLL_OR_NEW_IDS'})
-            options = {'partial_append': True} if partial else {}
+            options = {'partial_append': True} if partial or identity_stream and stream_recent else {}
             report['stream'] = stream(page, reviews, recent_verified=verified, **options)
             report['status'] = 'STREAM_CAPTURE_FINISHED'
             return report
