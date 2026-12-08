@@ -1,0 +1,45 @@
+name: SV Review daily email
+on:
+  push:
+    branches: [codex/daily-email-report]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s scraper -p 'test_review_daily_email_*.py'
+      - if: github.event_name == 'workflow_dispatch'
+        run: python scraper/review_daily_email_runtime.py --preview
+  integration:
+    if: github.event_name == 'push' && github.ref_name == 'codex/daily-email-report'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Send one labeled integration email
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPORT_SMTP_HOST: smtp.gmail.com
+          REPORT_SMTP_PORT: '587'
+          REPORT_SMTP_USER: ${{ secrets.REPORT_EMAIL_FROM }}
+          REPORT_SMTP_PASSWORD: ${{ secrets.REPORT_SMTP_PASSWORD }}
+          REPORT_EMAIL_FROM: ${{ secrets.REPORT_EMAIL_FROM }}
+          REPORT_EMAIL_TO: ${{ secrets.REPORT_EMAIL_ADDRESS }}
+        run: python scraper/review_daily_email_runtime.py --integration
