@@ -22,9 +22,11 @@ including the final five consecutively. The writer verifies all unseen IDs in
 the retained window, including those between known IDs. A verified full-feed observation
 also qualifies when a stable set of unique IDs matches the rechecked total.
 An unconfirmed sort on a larger feed can produce a bounded partial observation.
-Zero new reviews is complete when coverage is established. Holds on currently
-observed candidates and uncertain writes remain visible. Old backlog and dates
-have no role in determining daily completion.
+Zero new reviews is complete when coverage is established. A previously
+recorded historical identity hold stays visible and does not block a verified
+daily run when the same source is still ambiguous. Newly unresolved IDs,
+unverified coverage and uncertain writes still prevent daily completion.
+Publication dates remain metadata.
 
 Historical collection is a one-time onboarding operation. Plan an approved
 new store using `--mode initial-history --store-name "<registered name>" --plan-only`.

@@ -20,6 +20,8 @@ import local_review_append_pilot as pilot
 import scraper as production
 
 DAILY_VALIDATION_RESERVE_SECONDS = 45
+LEGACY_IDENTITY_HOLDS = {'legacy_identity_ambiguous', 'legacy_rating_only_date_unverified',
+                         'legacy_absolute_date_conflict'}
 COLLECTION_FAILURES = {'PROBE_ERROR','ACCESS_RESTRICTED_STOPPED','REVIEW_CONTEXT_LOST','BROWSER_CONNECTION_LOST'}
 
 
@@ -87,11 +89,17 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
             counts=dict(writer.outcomes)
             initial_complete=mode=='initial-history' and full and finished and not unresolved and not uncertain
             bootstrap_ready=bootstrap and finished and newest and len(writer.observed)==pilot.MIN_OVERLAP
-            legacy_holds={'legacy_identity_ambiguous','legacy_rating_only_date_unverified','legacy_absolute_date_conflict'}
             small_ready=(bootstrap and full and finished and not uncertain
-                         and all(writer.held.get(h) in legacy_holds for h in unresolved))
+                         and all(writer.held.get(h) in LEGACY_IDENTITY_HOLDS for h in unresolved))
+            historical_pending=set()
+            backlog=writer.journal.backlog(store['id'])
+            if daily_only:
+                # Only prior identity holds with the same stable source hash are historical.
+                historical_pending={h for h in unresolved if backlog.get(h) in LEGACY_IDENTITY_HOLDS
+                                    and writer.held.get(h) in LEGACY_IDENTITY_HOLDS}
+                unresolved-=historical_pending
             progress={}
-            if daily_only and commit and writer.journal.backlog(store['id']).keys() & writer.known:
+            if daily_only and commit and backlog.keys() & writer.known:
                 writer.journal.record_progress(store['id'],[],writer.known,{})
             if not daily_only:
                 progress=writer.save_progress(newest_verified=bootstrap_ready,complete=initial_complete,
@@ -126,11 +134,14 @@ def run_store(context, config, task, commit, run_id, *, mode="recent", recent_li
                 expected=report.get('expected_total_user_observed'),stop_reason=report.get('stop_reason'),
                 confirmed_new=counts.get('inserted',0),outcomes=counts,
                 duplicate_candidates=len(writer.duplicate_candidates),invalid_identity_cards=writer.invalid_identity_cards,
+                stored_source_links=len(writer.stored_at_start),
                 existing_observed=len(set(writer.observed)&writer.stored_at_start),
                 discovered_observed=len(set(writer.observed)-writer.stored_at_start),
                 preview_insertable=len(writer.previewed-writer.preview_legacy),preview_legacy_matches=len(writer.preview_legacy),
                 held_reasons=dict(Counter(writer.held.values())),daily_unresolved=len(unresolved) if daily_only else None,
-                historical_identity_pending=len(unresolved) if bootstrap and full else None,
+                historical_identity_pending=len(historical_pending) if daily_only else (
+                    len(unresolved) if bootstrap and full else None),
+                historical_identity_reasons=dict(Counter(writer.held[h] for h in historical_pending)),
                 boundary_advanced=False,daily_frontier_reached=coverage,boundary_reached=coverage,
                 stored_overlap=writer.overlap,coverage_incomplete=not (coverage or initial_complete) or bool(unresolved),
                 small_full_feed_verified=full,small_observation_saved=bool(commit and small_ready),
