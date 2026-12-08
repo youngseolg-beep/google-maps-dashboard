@@ -1,0 +1,19 @@
+name: UI loading status regression
+on:
+  push:
+    branches: [test/ui-loading-status-ci]
+    paths: ['.github/workflows/ui-loading-status-ci.yml']
+permissions:
+  contents: read
+jobs:
+  dashboard-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test
