@@ -33,8 +33,8 @@ jobs:
           from review_daily_email_runtime import send_report
           try:
               send_report({
-                  "subject": "테스트",
-                  "body": "테스트"
+                  "subject": "[SV REVIEW MASTER] 12월 8일 이메일 수신 재테스트",
+                  "body": "스팸 필터 허용 후 정상 수신 여부를 확인하기 위한 테스트 메일입니다.\n실제 일일 크롤링 완료 리포트는 아닙니다."
               })
           except Exception as exc:
               print("REPORT_DELIVERY_FAILED: " + type(exc).__name__)
