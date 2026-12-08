@@ -31,7 +31,6 @@
             .header-actions { display:grid!important; width:100%; grid-template-columns:minmax(0, 1fr) auto; align-items:center!important; margin-top:14px!important; gap:10px!important; }
             .header-actions > div:first-child { display:grid!important; grid-template-columns:repeat(2, minmax(0, 1fr)); width:100%; }
             .header-actions button { min-height:44px!important; padding:0 12px!important; font-size:14px!important; }
-            #status-tag { font-size:12px!important; white-space:nowrap; }
 
             #global-summary { margin-bottom:20px!important; padding:14px!important; }
             #global-summary > div { align-items:flex-start!important; gap:10px!important; }
@@ -169,7 +168,6 @@
             header h1 { font-size:18px!important; }
             header .header-actions { margin-top:8px!important; gap:8px!important; }
             .header-actions button { min-height:38px!important; padding:0 10px!important; font-size:13px!important; }
-            #status-tag { font-size:11px!important; }
 
             #global-summary { margin-bottom:10px!important; padding:9px 12px!important; border-radius:10px!important; }
             #global-summary > div { gap:7px!important; }
@@ -338,7 +336,6 @@
             .product-description { color:#827B72!important; }
             .header-actions > div:first-child { border:1px solid #E6E1D9; background:#FAF9F7!important; }
             .header-actions #insights-page-tab { color:#736C63!important; }
-            #status-tag { color:#777168!important; }
             #global-summary, #sv-selector, #review-filters, #keyword-stat-panel, #reviews-page aside > div, #review-summary { border-color:#E6E1D9!important; background:#FFF!important; box-shadow:none!important; }
             #global-new-low-reviews, #summary-low { color:#A16060!important; }
             .sv-tab { border-color:#E6E1D9!important; background:#FFF!important; color:#5B554D!important; }
@@ -492,6 +489,25 @@
             .insight-comparison-metric { padding:11px 0; border-right:0; border-bottom:1px solid #F0ECE7; }
             .insight-comparison-metric:last-child { border-bottom:0; }
         }
+        /* Connection indicator stays visible on both workspaces and mobile. */
+        header > div:first-child { flex:1; min-width:0; }
+        #status-tag { display:inline-flex; align-items:center; gap:9px; flex:0 0 auto; min-height:42px; margin-left:12px; padding:7px 12px; border:1px solid #BFD4F2; border-radius:9px; background:#EEF5FF; color:#1F55A0; font-size:13px; font-weight:700; line-height:1.35; }
+        #status-tag .connection-copy { display:grid; gap:2px; }
+        #status-tag .connection-detail { font-size:11px; font-weight:500; }
+        #status-tag .connection-detail:empty { display:none; }
+        #status-tag .connection-icon { width:16px; height:16px; flex:0 0 16px; border:2px solid #BFD4F2; border-top-color:#2563B7; border-radius:50%; animation:connection-spin .85s linear infinite; }
+        @keyframes connection-spin { to { transform:rotate(360deg); } }
+        #status-tag[data-state="connected"] { background:#F0F8F3; border-color:#CEE5D5; color:#286343; }
+        #status-tag[data-state="connected"] .connection-icon { width:9px; height:9px; flex-basis:9px; border:0; background:#358657; animation:none; }
+        #status-tag[data-state="error"] { background:#FFF2F2; border-color:#F0C8C8; color:#A12B2B; }
+        #status-tag[data-state="error"] .connection-icon { border:0; border-radius:0; animation:none; font-size:17px; font-weight:800; line-height:16px; text-align:center; }
+        #status-tag[data-state="error"] .connection-icon::before { content:'!'; }
+        @media (prefers-reduced-motion: reduce) { #status-tag .connection-icon { animation:none; } }
+        @media (max-width:767px) {
+            header { display:flex!important; align-items:center!important; gap:8px; justify-content:space-between!important; }
+            #status-tag { margin-left:0; min-height:40px; padding:6px 9px; gap:7px; font-size:12px; }
+            #status-tag .connection-detail { font-size:10px; }
+        }
     </style>
 </head>
 <body class="bg-[#F8F7F4] p-4 text-[#1F2329] sm:p-6 lg:p-8">
@@ -514,7 +530,13 @@
                     Insights
                 </button>
                 </div>
-                <div id="status-tag" class="text-[12px] font-medium text-emerald-300">데이터 연결 중...</div>
+            </div>
+            <div id="status-tag" data-state="loading" role="status" aria-live="polite" aria-atomic="true">
+                <span class="connection-icon" aria-hidden="true"></span>
+                <span class="connection-copy">
+                    <span id="connection-label">데이터 연결 중</span>
+                    <span id="connection-detail" class="connection-detail">매장 정보 불러오는 중</span>
+                </span>
             </div>
         </header>
 
@@ -927,7 +949,7 @@
             return response.json();
         }
 
-        async function loadReviewsFromSupabase() {
+        async function loadReviewsFromSupabase(onProgress = () => {}) {
             const reviews = [];
             let from = 0;
 
@@ -939,6 +961,7 @@
                 );
 
                 reviews.push(...batch);
+                onProgress(reviews.length);
 
                 if (batch.length < SUPABASE_PAGE_SIZE) break;
                 from += SUPABASE_PAGE_SIZE;
@@ -1110,13 +1133,35 @@
             return collectionDashboard(rows, stores);
         }
 
+        function setConnectionStatus(state, detail = '') {
+            document.getElementById('status-tag').dataset.state = state;
+            document.getElementById('connection-label').textContent = {
+                loading: '데이터 연결 중',
+                slow: '데이터 연결 지연',
+                connected: '리뷰 데이터 연결됨',
+                error: '데이터 연결 실패'
+            }[state];
+            document.getElementById('connection-detail').textContent = detail;
+        }
+
         async function init() {
-            const status = document.getElementById('status-tag');
+            let slowTimer;
+            let loading = true;
+            function progress(detail) {
+                if (!loading) return;
+                clearTimeout(slowTimer);
+                setConnectionStatus('loading', detail);
+                slowTimer = setTimeout(() => {
+                    if (loading) setConnectionStatus('slow', '응답 대기 중');
+                }, 15000);
+            }
 
             try {
+                progress('매장 정보 불러오는 중');
                 const stores = await loadStoresFromSupabase();
+                progress('리뷰 불러오는 중');
                 const [reviews, latestCrawlRun] = await Promise.all([
-                    loadReviewsFromSupabase(),
+                    loadReviewsFromSupabase(count => progress('리뷰 ' + count.toLocaleString('ko-KR') + '건 불러옴')),
                     loadLatestCrawlRunFromSupabase(stores).catch(error => {
                         console.error('crawl_runs 조회 실패', error);
                         return null;
@@ -1127,7 +1172,7 @@
                 allStores = stores;
                 crawlStatus = latestCrawlRun;
 
-                status.innerText = `리뷰 데이터 연결됨`;
+                progress('화면 준비 중');
                 renderGlobalSummary();
                 renderSvStoreCountSummary();
                 const today = formatDateYmd(new Date());
@@ -1140,11 +1185,14 @@
                 renderSvStoreCountSummary();
                 renderMobileOperationalSummary();
                 refreshAllViews();
+                setConnectionStatus('connected');
             } catch (error) {
                 console.error('Supabase 데이터 연결 실패', error);
-                status.innerText = '데이터 연결 실패';
-                status.className = 'px-3 py-1 bg-red-100 rounded-full text-[10px] font-bold text-red-600';
+                setConnectionStatus('error', '새로고침 후 다시 시도');
                 document.getElementById('review-container').innerHTML = '<div class="text-center py-20 text-red-400 font-bold">Supabase 리뷰 데이터를 불러오지 못했습니다.</div>';
+            } finally {
+                loading = false;
+                clearTimeout(slowTimer);
             }
         }
 

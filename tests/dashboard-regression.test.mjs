@@ -17,7 +17,7 @@ function loadDashboard() {
   const context = vm.createContext({
     window: { matchMedia: () => ({ matches: false }), addEventListener: () => {} },
     document: { getElementById: id => {
-      if (!elements.has(id)) elements.set(id, { innerHTML: '' });
+      if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', dataset: {} });
       return elements.get(id);
     } },
     fetch: () => { throw new Error('Network access is forbidden in regression tests'); },
@@ -45,7 +45,7 @@ function loadDashboard() {
       classifyMonthlyTrendDate, getMonthlyTrend, matchesKeywordCategory,
       renderKeywordCloud, getKstMonth,
       summarizeCollectionRun, latestStoreCollectionLabel,
-      activeStoreReviews, collectionDashboard, isNewReview,
+      activeStoreReviews, collectionDashboard, isNewReview, setConnectionStatus,
     };
   `, context, { filename: 'index.html:inline-script' });
   return { app: context.dashboardTest, element: id => elements.get(id) };
@@ -285,4 +285,27 @@ test('daily completion is independent of historical backlog and exposes operatio
   assert.equal(app.latestStoreCollectionLabel('Daily'), '일일 완료 · 과거 보류 36 · 과거 범위 미확인');
   assert.equal(app.latestStoreCollectionLabel('Mapping'), '매핑 실패');
   assert.equal(app.latestStoreCollectionLabel('Uncertain'), '저장 결과 미확정');
+});
+
+
+test('connection indicator reports loading, slow response, connected and error distinctly', () => {
+  const {app, element} = loadDashboard();
+  for (const [state, label, detail] of [
+    ['loading', '데이터 연결 중', '리뷰 1,000건 불러옴'],
+    ['slow', '데이터 연결 지연', '응답 대기 중'],
+    ['connected', '리뷰 데이터 연결됨', ''],
+    ['error', '데이터 연결 실패', '새로고침 후 다시 시도'],
+  ]) {
+    app.setConnectionStatus(state, detail);
+    assert.equal(element('status-tag').dataset.state, state);
+    assert.equal(element('connection-label').textContent, label);
+    assert.equal(element('connection-detail').textContent, detail);
+  }
+});
+
+test('connection indicator starts visible and is outside the mobile-hidden header actions', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /<div id="status-tag" data-state="loading" role="status" aria-live="polite"/);
+  assert.match(html, /<\/button>\s*<\/div>\s*<\/div>\s*<div id="status-tag"/);
+  assert.match(html, /@media \(prefers-reduced-motion: reduce\)/);
 });
