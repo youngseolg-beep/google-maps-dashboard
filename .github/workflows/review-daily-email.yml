@@ -1,12 +1,20 @@
 name: SV Review daily email
 on:
+  schedule:
+    - cron: '30,45 1 * * *'
+    - cron: '0,15,30,45 2-4 * * *'
+    - cron: '0 5 * * *'
   push:
-    branches: [codex/daily-email-report]
+    branches: [main, codex/daily-email-report]
+    paths:
+      - '.github/workflows/review-daily-email.yml'
+      - 'scraper/*review_daily_email*.py'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   verify:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -19,13 +27,15 @@ jobs:
       - run: python -m unittest discover -s scraper -p 'test_review_daily_email_*.py'
       - if: github.event_name == 'workflow_dispatch'
         run: python scraper/review_daily_email_runtime.py --preview
-  integration:
-    if: github.event_name == 'push' && github.ref_name == 'codex/daily-email-report'
-    needs: verify
+  daily:
+    if: github.event_name == 'schedule' && github.ref_name == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
+    concurrency:
+      group: sv-review-daily-email
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,8 +43,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Send one labeled integration email
+      - name: Check collection and deliver the daily report
         env:
+          TZ: Asia/Seoul
           GITHUB_TOKEN: ${{ github.token }}
           REPORT_SMTP_HOST: smtp.gmail.com
           REPORT_SMTP_PORT: '587'
@@ -42,4 +53,9 @@ jobs:
           REPORT_SMTP_PASSWORD: ${{ secrets.REPORT_SMTP_PASSWORD }}
           REPORT_EMAIL_FROM: ${{ secrets.REPORT_EMAIL_FROM }}
           REPORT_EMAIL_TO: ${{ secrets.REPORT_EMAIL_ADDRESS }}
-        run: python scraper/review_daily_email_runtime.py --integration
+        run: |
+          if [[ "$(date +%F)" < 2026-12-09 ]]; then
+            echo REPORT_BEFORE_FIRST_SCHEDULED_DAY
+            exit 0
+          fi
+          python scraper/review_daily_email_runtime.py --daily
