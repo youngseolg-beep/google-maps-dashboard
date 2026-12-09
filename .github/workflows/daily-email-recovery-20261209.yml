@@ -1,0 +1,39 @@
+name: Daily email recovery 2026-12-09
+on:
+  push:
+    branches: [ops/daily-email-recovery-20261209]
+    paths: ['.github/workflows/daily-email-recovery-20261209.yml']
+permissions:
+  contents: read
+jobs:
+  recover-daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: sv-review-daily-email
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run existing daily report with shared delivery claim
+        env:
+          TZ: Asia/Seoul
+          GITHUB_TOKEN: ${{ github.token }}
+          REPORT_SMTP_HOST: smtp.gmail.com
+          REPORT_SMTP_PORT: '587'
+          REPORT_SMTP_USER: ${{ secrets.REPORT_EMAIL_FROM }}
+          REPORT_SMTP_PASSWORD: ${{ secrets.REPORT_SMTP_PASSWORD }}
+          REPORT_EMAIL_FROM: ${{ secrets.REPORT_EMAIL_FROM }}
+          REPORT_EMAIL_TO: ${{ secrets.REPORT_EMAIL_ADDRESS }}
+        run: |
+          if [[ "$(date +%F)" != 2026-12-09 ]]; then
+            echo REPORT_RECOVERY_DATE_EXPIRED
+            exit 0
+          fi
+          python scraper/review_daily_email_runtime.py --daily
